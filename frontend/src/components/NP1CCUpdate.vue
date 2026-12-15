@@ -102,7 +102,8 @@ onUnmounted(() => clearInterval(polling))
         <p v-if="target?.reason">{{ target.reason }}</p>
         <details v-if="target?.notes"><summary>変更内容</summary><p class="update-notes">{{ target.notes }}</p></details>
         <p v-if="status.pendingVersion">v{{ status.pendingVersion }} をダウンロード済みです。</p>
-        <p v-if="waitingForWeb || status.phase || status.message" role="status">{{ waitingForWeb ? '管理画面の再接続を待っています' : status.phase ? labels[status.phase] : status.message }}</p>
+        <p v-if="!waitingForWeb && !status.phase && status.result === 'error' && status.message" role="alert">{{ status.message }}</p>
+        <p v-else-if="waitingForWeb || status.phase || status.message" role="status">{{ waitingForWeb ? '管理画面の再接続を待っています' : status.phase ? labels[status.phase] : status.message }}</p>
         <div class="update-actions">
           <button class="secondary" :disabled="busy || dirty" @click="submit('check')">更新を確認</button>
           <button class="primary" :disabled="busy || dirty || !applyVersion" @click="confirming = applyVersion ?? ''">即時更新を実行</button>

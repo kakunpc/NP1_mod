@@ -96,3 +96,29 @@ test('update notice remembers each dismissal and the picker applies only the sel
   await panel.getByRole('button', { name: '更新を開始' }).click()
   await expect.poll(() => applied).toEqual([{ version: '0.8.5' }])
 })
+
+test('a space failure ends the busy state and shows the required space', async ({ page }) => {
+  test.skip(!reviewURL, 'Set NCC_UI_REVIEW_URL to an isolated static UI server.')
+  let failed = false
+  const message = '更新失敗：内部ストレージの空き容量が不足しています（必要 80 MiB、空き 64 MiB、不足 16 MiB）。空き容量を確保してください。'
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/np1cc-update')) {
+      const state = failed ? { result: 'error', message } : { phase: 'applying' }
+      return route.fulfill({ json: { current: '0.8.6', settings: { mode: 'check', allow4G: false }, ...state } })
+    }
+    if (path.endsWith('/events')) return route.fulfill({ contentType: 'text/event-stream', body: ': fixture\n\n' })
+    if (path.endsWith('/auth/session')) return route.fulfill({ json: { csrf: 'fixture' } })
+    if (path.endsWith('/settings')) return route.fulfill({ json: { revision: 1, theme: 'light', locale: 'ja', favorites: [] } })
+    if (path.endsWith('/capabilities')) return route.fulfill({ json: [] })
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(`${reviewURL}/#system/settings`)
+  const panel = page.getByRole('region', { name: 'NP1 Control Center の更新' })
+  const check = panel.getByRole('button', { name: '更新を確認' })
+  await expect(check).toBeDisabled()
+  failed = true
+  await expect(panel.getByRole('alert')).toHaveText(message, { timeout: 10000 })
+  await expect(check).toBeEnabled()
+  await expect(panel.getByText('更新を適用中')).toHaveCount(0)
+})

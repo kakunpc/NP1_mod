@@ -34,7 +34,8 @@ func (t fullUpdateStatusTransport) RoundTrip(req *http.Request) (*http.Response,
 	if err != nil || req.Method != http.MethodGet || req.URL.Path != "/update" || response.StatusCode != http.StatusOK {
 		return response, err
 	}
-	if update.FullUpdateProgress() == "" {
+	version := update.FullUpdateProgress()
+	if version == "" {
 		return response, nil
 	}
 	defer response.Body.Close()
@@ -44,12 +45,22 @@ func (t fullUpdateStatusTransport) RoundTrip(req *http.Request) (*http.Response,
 	}
 	var status map[string]json.RawMessage
 	if json.Unmarshal(data, &status) == nil && status != nil {
-		status["phase"] = json.RawMessage(`"applying"`)
-		status["result"] = json.RawMessage(`"applying"`)
-		status["message"], _ = json.Marshal("配備一式を更新しています")
+		setFullUpdateStatus(status, update.LegacySpaceFailure(version))
 		data, _ = json.Marshal(status)
 	}
 	response.Body = io.NopCloser(bytes.NewReader(data))
 	response.ContentLength = int64(len(data))
 	return response, nil
+}
+
+func setFullUpdateStatus(status map[string]json.RawMessage, failure string) {
+	if failure != "" {
+		delete(status, "phase")
+		status["result"] = json.RawMessage(`"error"`)
+		status["message"], _ = json.Marshal(failure)
+		return
+	}
+	status["phase"] = json.RawMessage(`"applying"`)
+	status["result"] = json.RawMessage(`"applying"`)
+	status["message"], _ = json.Marshal("配備一式を更新しています")
 }

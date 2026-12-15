@@ -205,7 +205,7 @@ func TestTransientFullUnitCompatibility(t *testing.T) {
 			if tc.second != "" && !strings.Contains(err.Error(), tc.second) {
 				t.Fatal(err)
 			}
-			for _, want := range []string{fullAddressFamilies, "--property=ProtectHome=yes", "--property=ProtectSystem=strict", "--property=NoNewPrivileges=yes", "--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun, "--update-legacy=true", bridgeVersion} {
+			for _, want := range []string{fullAddressFamilies, "--property=ProtectHome=yes", "--property=ProtectSystem=strict", "--property=NoNewPrivileges=yes", "--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun + " -/run/np1-control-update -" + sdMount, "--update-legacy=true", bridgeVersion} {
 				if !slices.Contains(calls[0], want) {
 					t.Fatal("missing", want)
 				}
