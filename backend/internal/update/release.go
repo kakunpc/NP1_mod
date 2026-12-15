@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	Version      = "0.8.6"
+	Version      = "0.9.0"
 	Socket       = "/run/np1-control-update/control.sock"
 	manifestName = "np1cc-update.json"
 	sigName      = "np1cc-update.json.sig"
