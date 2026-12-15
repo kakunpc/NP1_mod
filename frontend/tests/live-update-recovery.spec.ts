@@ -98,6 +98,7 @@ test.describe('live updates recover in the open tab',()=>{
  test('online replaces stalled reads and an apparently open event stream immediately',async({page})=>{
   const state=await open(page)
   await expect(page.getByRole('heading',{name:'Fixture Carrier'})).toBeVisible()
+  await expect(page.locator('.cellular-usage-month')).toContainText('4 GB')
   state.summary='waiting'
   state.traffic='waiting'
   await Promise.all([
@@ -118,6 +119,8 @@ test.describe('live updates recover in the open tab',()=>{
   const state=await open(page)
   const usage=page.locator('.cellular-usage-foot')
   await expect(usage).toContainText('最終更新')
+  await expect(page.getByRole('heading',{name:'Fixture Carrier'})).toBeVisible()
+  await expect(page.locator('.cellular-usage-month')).toContainText('4 GB')
   state.summary='waiting'
   state.traffic='waiting'
   await Promise.all([
