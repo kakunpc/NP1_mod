@@ -49,17 +49,31 @@ func launchFull(ctx context.Context, version string, legacy bool) error {
 	if !stableTag.MatchString("v"+version) || os.Geteuid() != 0 {
 		return errors.New("invalid owner update invocation")
 	}
+	return startFullUnit(ctx, version, legacy, command)
+}
+
+const fullAddressFamilies = "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"
+
+func startFullUnit(ctx context.Context, version string, legacy bool, run func(context.Context, string, ...string) ([]byte, error)) error {
 	args := []string{
 		"--unit=" + fullUnit, "--collect", "--no-block", "--property=Type=oneshot",
 		"--property=TimeoutStartSec=25min", "--property=RuntimeDirectory=" + fullUnit,
 		"--property=RuntimeDirectoryMode=0755", "--property=UMask=0077",
 		"--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
 		"--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun,
-		"--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+		fullAddressFamilies,
 		"/run/np1-control/ncc", "--mode", "update-full", "--update-target", version,
 		"--update-legacy=" + strconv.FormatBool(legacy),
 	}
-	if out, err := command(ctx, "systemd-run", args...); err != nil {
+	out, err := run(ctx, "systemd-run", args...)
+	// Some NP1 builds reject this transient property before creating a unit.
+	// Never retry ambiguous failures, unknown settings or a cancelled launch.
+	if err != nil && ctx.Err() == nil && strings.TrimSpace(string(out)) == "Failed to start transient service unit: Cannot set property RestrictAddressFamilies, or unknown property." {
+		log.Print("systemd does not support transient RestrictAddressFamilies; retrying the owner update without this property")
+		args = slices.DeleteFunc(args, func(arg string) bool { return arg == fullAddressFamilies })
+		out, err = run(ctx, "systemd-run", args...)
+	}
+	if err != nil {
 		return fmt.Errorf("starting owner update: %w: %s", err, out)
 	}
 	return nil
@@ -68,7 +82,7 @@ func launchFull(ctx context.Context, version string, legacy bool) error {
 // The old updater calls the stock binary-only path. Once that transaction is
 // complete, the new broker can ask systemd to run the signed companion update.
 func StartLegacyBridge(ctx context.Context) {
-	if Version != "0.8.7" || os.Geteuid() != 0 {
+	if Version != bridgeVersion || os.Geteuid() != 0 {
 		return
 	}
 	d := device{base: baseDir}
@@ -187,7 +201,7 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	oldBinary := d.binary()
 	if legacy {
 		oldBinary = d.file("previous.ncc")
-		if !fileMatches(d.binary(), m.BinarySHA, maxBinary) || s.Current != m.Version {
+		if version != bridgeVersion || !fileMatches(d.binary(), m.BinarySHA, maxBinary) || s.Current != m.Version {
 			return errors.New("旧更新処理が選んだバイナリと配備一式が一致しません")
 		}
 		if fileMatches(filepath.Join(d.base, "bin/ncc-updater"), m.BinarySHA, maxBinary) {

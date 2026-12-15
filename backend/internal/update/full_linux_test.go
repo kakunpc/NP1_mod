@@ -7,9 +7,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -154,5 +156,115 @@ func TestFullUnitKeepsOwnerServiceIdentity(t *testing.T) {
 	}
 	if got := fullUnitContents(standard, "np1-control.service", "61001", false); !bytes.Equal(got, standard) {
 		t.Fatalf("standard Web unit changed: %s", got)
+	}
+}
+
+func TestTransientFullUnitCompatibility(t *testing.T) {
+	const unsupported = "Failed to start transient service unit: Cannot set property RestrictAddressFamilies, or unknown property.\n"
+	for _, tc := range []struct {
+		name, first, second string
+		cancel              bool
+		calls               int
+		wantErr             bool
+	}{
+		{"supported", "", "", false, 1, false},
+		{"unsupported", unsupported, "", false, 2, false},
+		{"another property", strings.Replace(unsupported, "RestrictAddressFamilies", "ProtectSystem", 1), "", false, 1, true},
+		{"access denied", "Access denied: RestrictAddressFamilies", "", false, 1, true},
+		{"already running", "Unit already exists", "", false, 1, true},
+		{"retry failed", unsupported, "Unit already exists", false, 2, true},
+		{"cancelled", unsupported, "", true, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var calls [][]string
+			err := startFullUnit(ctx, bridgeVersion, true, func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name != "systemd-run" {
+					t.Fatal(name)
+				}
+				calls = append(calls, slices.Clone(args))
+				if len(calls) > 2 {
+					t.Fatal("too many attempts")
+				}
+				msg := tc.first
+				if len(calls) == 2 {
+					msg = tc.second
+				}
+				if tc.cancel {
+					cancel()
+				}
+				if msg != "" {
+					return []byte(msg), errors.New("exit status 1")
+				}
+				return nil, nil
+			})
+			if len(calls) != tc.calls || (err != nil) != tc.wantErr {
+				t.Fatalf("calls=%d err=%v", len(calls), err)
+			}
+			if tc.second != "" && !strings.Contains(err.Error(), tc.second) {
+				t.Fatal(err)
+			}
+			for _, want := range []string{fullAddressFamilies, "--property=ProtectHome=yes", "--property=ProtectSystem=strict", "--property=NoNewPrivileges=yes", "--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun, "--update-legacy=true", bridgeVersion} {
+				if !slices.Contains(calls[0], want) {
+					t.Fatal("missing", want)
+				}
+			}
+			if len(calls) == 2 {
+				i := slices.Index(calls[0], fullAddressFamilies)
+				if !slices.Equal(calls[1], slices.Delete(calls[0], i, i+1)) {
+					t.Fatal("unexpected changes in compatibility launch")
+				}
+			}
+		})
+	}
+}
+
+func TestBridgeFullSignatureAndValidation(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := fullFixture(t)
+	m.Version = bridgeVersion
+	m.Full, m.BridgeFull = nil, m.Full
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy struct {
+		Full      *fullManifest
+		Plate     *plateManifest
+		BinarySHA string `json:"binarySha256"`
+	}
+	if err = json.Unmarshal(raw, &legacy); err != nil || legacy.Full != nil || legacy.Plate != nil || legacy.BinarySHA != m.BinarySHA {
+		t.Fatal("old updater must select the signed executable first")
+	}
+	sig := ed25519.Sign(key, raw)
+	got, err := verifyManifest(raw, sig, pub)
+	if err != nil || got.Full == nil || got.Full.AssetSHA != m.BridgeFull.AssetSHA || got.BridgeFull != nil {
+		t.Fatal("missing verified full deployment", err)
+	}
+	if _, err = verifyManifest(bytes.Replace(raw, []byte("bridgeFull"), []byte("full"), 1), sig, pub); err == nil {
+		t.Fatal("accepted altered envelope")
+	}
+	for _, change := range []func(*manifest){
+		func(m *manifest) { m.Version = "0.9.3" },
+		func(m *manifest) { m.Full = m.BridgeFull },
+		func(m *manifest) { m.BridgeFull.Files = nil },
+		func(m *manifest) { m.BridgeFull.Transition = &fullTransition{} },
+		func(m *manifest) { m.BinarySHA = digest([]byte("other")) },
+	} {
+		altered := m
+		spec := *m.BridgeFull
+		altered.BridgeFull = &spec
+		change(&altered)
+		b, err := json.Marshal(altered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = verifyManifest(b, ed25519.Sign(key, b), pub); err == nil {
+			t.Fatal("invalid signed bridge accepted")
+		}
 	}
 }
