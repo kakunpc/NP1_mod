@@ -194,7 +194,7 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	if hash, err := fileHash("/usr/local/bin/DriveRec", 128<<20); err != nil || hash != m.DriveRec {
 		return errors.New("純正録画バイナリの構成が一致しません")
 	}
-	if hash, err := fileHash(filepath.Join(d.base, retainedDetector), maxPlate); err != nil || hash != m.Full.Detector {
+	if m.Full.retainsDetector() && !fileMatches(filepath.Join(d.base, retainedDetector), m.Full.Detector, maxPlate) {
 		return errors.New("既設の検出器がこの更新に対応していません")
 	}
 	return d.applyFull(ctx, item, s, oldBinary)
@@ -279,7 +279,7 @@ func fullMembers(zipFile *zip.Reader, m *fullManifest) (map[string]*zip.File, er
 		digests[f.Path] = f.SHA
 	}
 	for name, digest := range model.Files {
-		if name != "detector.tflite" && digests["plate/models/"+name] != digest {
+		if (name != "detector.tflite" || !m.retainsDetector()) && digests["plate/models/"+name] != digest {
 			return nil, errors.New("認識モデル一式が配備内容に含まれていません")
 		}
 	}

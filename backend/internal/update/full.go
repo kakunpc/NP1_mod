@@ -53,7 +53,7 @@ func fullPathAllowed(name string) bool {
 	switch name {
 	case "bin/ncc", "vpn/bin/tailscale", "vpn/bin/tailscaled", "vpn/source.json", "plate/libonnxruntime.so.1.30.0", "plate/models/LICENSE":
 		return true
-	case retainedDetector, "tools/official-update.pub":
+	case "tools/official-update.pub":
 		return false
 	}
 	if source, ok := strings.CutPrefix(name, "systemd/"); ok {
@@ -84,7 +84,7 @@ func validFullManifest(m manifest) bool {
 		size += file.Size
 	}
 	if size > maxFull || files["bin/ncc"] != m.BinarySHA || files["experimental/libncc-driverec-hook.so"] != m.Hook ||
-		files["experimental/ncc-recorder-injector"] != m.Injector {
+		files["experimental/ncc-recorder-injector"] != m.Injector || files[retainedDetector] != "" && files[retainedDetector] != p.Detector {
 		return false
 	}
 	for _, name := range []string{"vpn/bin/tailscale", "vpn/bin/tailscaled", "plate/plate-engine", "plate/libonnxruntime.so.1.30.0",
@@ -99,4 +99,8 @@ func validFullManifest(m manifest) bool {
 		}
 	}
 	return true
+}
+
+func (p *fullManifest) retainsDetector() bool {
+	return !slices.ContainsFunc(p.Files, func(file fullFile) bool { return file.Path == retainedDetector })
 }

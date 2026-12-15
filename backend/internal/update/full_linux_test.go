@@ -57,10 +57,24 @@ func TestFullManifestUsesLegacyEnvelopeAndValidatesContents(t *testing.T) {
 	if err != nil || verified.Schema != 1 || verified.MinUpdater != 1 || verified.Full == nil {
 		t.Fatalf("full update must be signed with the legacy-readable envelope: %v", err)
 	}
-	for _, disallowed := range []string{retainedDetector, "tools/../private", "systemd/app-@DriveRec.service", "state/recordings.json", "../../etc/passwd"} {
+	for _, disallowed := range []string{"tools/../private", "systemd/app-@DriveRec.service", "state/recordings.json", "../../etc/passwd"} {
 		if fullPathAllowed(disallowed) {
 			t.Fatalf("accepted non-owner update destination %s", disallowed)
 		}
+	}
+	if !m.Full.retainsDetector() {
+		t.Fatal("expected the detector to be reused from the installed package")
+	}
+	withDetector := m
+	full := *m.Full
+	full.Files = append(append([]fullFile(nil), m.Full.Files...), fullFile{Path: retainedDetector, Size: 18, SHA: m.Full.Detector})
+	withDetector.Full = &full
+	if !validFullManifest(withDetector) || full.retainsDetector() {
+		t.Fatal("a signed replacement detector should be installable")
+	}
+	full.Files[len(full.Files)-1].SHA = digest([]byte("different detector"))
+	if validFullManifest(withDetector) {
+		t.Fatal("accepted a detector that does not match the signed model contract")
 	}
 	var packed bytes.Buffer
 	writer := zip.NewWriter(&packed)

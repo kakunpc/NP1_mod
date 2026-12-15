@@ -340,7 +340,7 @@ func (d *daemon) compatible(m manifest, s *state) error {
 	}
 	if m.Full != nil {
 		if !fileMatches("/usr/local/bin/DriveRec", m.DriveRec, 128<<20) ||
-			!fileMatches(filepath.Join(d.dev.base, retainedDetector), m.Full.Detector, maxPlate) {
+			m.Full.retainsDetector() && !fileMatches(filepath.Join(d.dev.base, retainedDetector), m.Full.Detector, maxPlate) {
 			return errors.New("録画または認識の既設構成が配備一式の更新に対応していません")
 		}
 		return nil

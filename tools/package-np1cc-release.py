@@ -68,8 +68,10 @@ def plate_update(bundle: Path, output: Path, base_ref: str) -> dict:
     return {'assetSize': size, 'assetSha256': sha(archive.read_bytes()), 'files': files, 'requires': requires}
 
 
-def full_update(bundle: Path, output: Path, staged: list[tuple[PurePosixPath, Path]]) -> dict:
-    retained = {'plate/models/detector.tflite', 'tools/official-update.pub'}
+def full_update(bundle: Path, output: Path, staged: list[tuple[PurePosixPath, Path]], include_detector: bool) -> dict:
+    retained = {'tools/official-update.pub'}
+    if not include_detector:
+        retained.add('plate/models/detector.tflite')
     managed_roots = {'bin', 'experimental', 'plate', 'systemd', 'tools', 'vpn'}
     files = []
     archive = output / 'np1cc-update-full.zip'
@@ -150,7 +152,10 @@ def main() -> None:
     scopes = parser.add_mutually_exclusive_group()
     scopes.add_argument('--plate-from-ref', help='Git ref used to identify changed recognition models')
     scopes.add_argument('--full-update', action='store_true', help='Publish the signed full owner deployment payload')
+    parser.add_argument('--include-detector', action='store_true', help='Include a detector cleared for redistribution in the full update')
     args = parser.parse_args()
+    if args.include_detector and not args.full_update:
+        parser.error('--include-detector requires --full-update')
     if (args.update_only or args.plate_from_ref or args.full_update) and not args.from_binary:
         parser.error('an update requires at least one --from-binary')
     key = serialization.load_pem_private_key(args.key.read_bytes(), password=None)
@@ -211,7 +216,7 @@ def main() -> None:
         updater_upgrade(bundle, args.out, version, key)
         release_notices(args.out, version)
     if args.full_update:
-        manifest['full'] = full_update(bundle, args.out, files)
+        manifest['full'] = full_update(bundle, args.out, files, args.include_detector)
         release_notices(args.out, version)
     signed(args.out, 'np1cc-update.json', manifest, key)
     print(f'NP1CC v{version} compatible update package created')
