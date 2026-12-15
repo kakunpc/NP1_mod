@@ -17,16 +17,18 @@ import (
 )
 
 const (
-	Version      = "0.9.1"
+	Version      = "0.8.7"
 	Socket       = "/run/np1-control-update/control.sock"
 	manifestName = "np1cc-update.json"
 	sigName      = "np1cc-update.json.sig"
 	assetName    = "np1cc-update-linux-arm64.gz"
 	plateName    = "np1cc-update-plate.zip"
+	fullName     = "np1cc-update-full.zip"
 	maxMetadata  = 64 << 10
 	maxBinary    = 48 << 20
 	maxAsset     = 32 << 20
 	maxPlate     = 96 << 20
+	maxFull      = 384 << 20
 )
 
 var (
@@ -50,6 +52,7 @@ type manifest struct {
 	BinarySize int64          `json:"binarySize"`
 	BinarySHA  string         `json:"binarySha256"`
 	Plate      *plateManifest `json:"plate,omitempty"`
+	Full       *fullManifest  `json:"full,omitempty"`
 }
 
 type plateManifest struct {
@@ -108,8 +111,11 @@ func verifyManifest(raw, sig []byte, key ed25519.PublicKey) (manifest, error) {
 		!hashValid(m.AssetSHA) || !hashValid(m.BinarySHA) || !hashValid(m.DriveRec) || !hashValid(m.Hook) || !hashValid(m.Injector) || len(m.From) == 0 {
 		return m, errors.New("未対応の更新パッケージです")
 	}
-	if !(m.Schema == 1 && m.MinUpdater == 1 && m.Plate == nil || m.Schema == 2 && m.MinUpdater == 2 && validPlateManifest(m.Plate)) {
+	if !(m.Schema == 1 && m.MinUpdater == 1 && m.Plate == nil || m.Schema == 2 && m.MinUpdater == 2 && validPlateManifest(m.Plate) && m.Full == nil) {
 		return m, errors.New("未対応の更新パッケージです")
+	}
+	if m.Full != nil && !validFullManifest(m) {
+		return m, errors.New("配備一式の更新情報が不正です")
 	}
 	for _, hash := range m.From {
 		if !hashValid(hash) {
@@ -210,6 +216,7 @@ type candidate struct {
 	Reason   string `json:"reason,omitempty"`
 	url      string
 	plateURL string
+	fullURL  string
 	raw      []byte
 	sig      []byte
 	meta     manifest
@@ -277,6 +284,13 @@ func releaseCandidate(ctx context.Context, fetch downloadFunc, key ed25519.Publi
 			item.Reason = "認識モデルの更新ファイルが見つかりません"
 		}
 		item.Size += item.meta.Plate.AssetSize
+	}
+	if item.meta.Full != nil {
+		item.fullURL = assets[fullName]
+		if item.fullURL == "" {
+			item.Reason = "配備一式の更新ファイルが見つかりません"
+		}
+		item.Size = item.meta.Full.AssetSize
 	}
 	return item, nil
 }

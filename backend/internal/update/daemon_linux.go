@@ -306,9 +306,11 @@ func (d *daemon) runJob(ctx context.Context, action, version string, next *state
 			next.Candidates = append(next.Candidates, item)
 			continue
 		}
-		d.setPhase("downloading")
-		if err := d.dev.stage(ctx, d.fetch, wifiOnly, item); err != nil {
-			return err
+		if item.meta.Full == nil {
+			d.setPhase("downloading")
+			if err := d.dev.stage(ctx, d.fetch, wifiOnly, item); err != nil {
+				return err
+			}
 		}
 		pending := queued{Boot: d.boot, Version: item.Version, Raw: item.raw, Signature: item.sig}
 		if action == "auto" && next.Settings.Mode == modeBoot {
@@ -336,6 +338,13 @@ func (d *daemon) compatible(m manifest, s *state) error {
 	if err != nil || !slices.Contains(m.From, current) || !otapolicy.FirmwareMatches() {
 		return errors.New("この導入状態には手動配備が必要です")
 	}
+	if m.Full != nil {
+		if !fileMatches("/usr/local/bin/DriveRec", m.DriveRec, 128<<20) ||
+			!fileMatches(filepath.Join(d.dev.base, retainedDetector), m.Full.Detector, maxPlate) {
+			return errors.New("録画または認識の既設構成が配備一式の更新に対応していません")
+		}
+		return nil
+	}
 	for _, file := range []struct{ path, hash string }{
 		{"/usr/local/bin/DriveRec", m.DriveRec},
 		{filepath.Join(d.dev.base, "recorder-hook/libncc-driverec-hook.so"), m.Hook},
@@ -361,6 +370,15 @@ func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 		next.Pending = nil
 		d.dev.removeCandidate()
 		return err
+	}
+	if m.Full != nil {
+		if err := launchFull(ctx, m.Version, false); err != nil {
+			return err
+		}
+		next.Pending = nil
+		next.NextCheck = time.Now().Add(checkInterval)
+		next.Result, next.Message = "applying", "配備一式の更新を開始しました"
+		return nil
 	}
 	err = d.dev.apply(ctx, m)
 	if errors.Is(err, errUpdateBusy) || errors.Is(err, errUpdateNotReady) {

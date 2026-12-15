@@ -53,6 +53,8 @@ func main() {
 	updateURL := flag.String("update-url", "", "internal updater fetch URL")
 	updateLimit := flag.Int64("update-limit", 0, "internal updater fetch byte limit")
 	updateWiFi := flag.Bool("update-wifi", true, "bind internal updater fetch to the NP1 Wi-Fi interface")
+	updateTarget := flag.String("update-target", "", "signed package version for the full updater")
+	updateLegacy := flag.Bool("update-legacy", false, "finish an update started by the 0.8.6 updater")
 	flag.Parse()
 	if *numberShareManagedConfig == "" {
 		*numberShareManagedConfig = numbershare.ManagedConfigPath(*numberShareStateDir)
@@ -73,7 +75,7 @@ func main() {
 		}
 		fmt.Println(identity)
 		return
-	case "update-serve", "update-recover", "update-key-check", "update-fetch":
+	case "update-serve", "update-recover", "update-key-check", "update-fetch", "update-full":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		var e error
@@ -86,6 +88,8 @@ func main() {
 			e = update.CheckKey(*updateKey)
 		case "update-fetch":
 			e = update.Fetch(ctx, *updateWiFi, *updateURL, *updateLimit, os.Stdout)
+		case "update-full":
+			e = update.RunFull(ctx, *updateTarget, *updateLegacy)
 		}
 		if e != nil {
 			log.Fatal(e)
@@ -429,6 +433,7 @@ func main() {
 		}
 		fmt.Println("Network authentication enabled; Web password removed; HTTP management enabled")
 	case "broker":
+		go update.StartLegacyBridge(context.Background())
 		log.Fatal(broker.Serve(*socket, uint32(*uid)))
 	case "plate-sensor":
 		if e := runPlateSensor(*conf); e != nil {

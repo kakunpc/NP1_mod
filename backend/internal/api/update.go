@@ -1,6 +1,9 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 
 func (s *Server) updateRoutes() {
 	client := broker.ClientWithHeaderTimeout(update.Socket, 5*time.Second)
+	client.Transport = fullUpdateStatusTransport{client.Transport}
 	for _, route := range []struct{ pattern, path, audit string }{
 		{"GET /api/v1/system/np1cc-update", "/update", ""},
 		{"PUT /api/v1/system/np1cc-update", "/update", "np1cc-update.settings"},
@@ -21,4 +25,31 @@ func (s *Server) updateRoutes() {
 			s.forwardControlWithClient(w, r, route.path, route.audit, 512, client)
 		})
 	}
+}
+
+type fullUpdateStatusTransport struct{ http.RoundTripper }
+
+func (t fullUpdateStatusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := t.RoundTripper.RoundTrip(req)
+	if err != nil || req.Method != http.MethodGet || req.URL.Path != "/update" || response.StatusCode != http.StatusOK {
+		return response, err
+	}
+	if update.FullUpdateProgress() == "" {
+		return response, nil
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if err != nil {
+		return nil, err
+	}
+	var status map[string]json.RawMessage
+	if json.Unmarshal(data, &status) == nil && status != nil {
+		status["phase"] = json.RawMessage(`"applying"`)
+		status["result"] = json.RawMessage(`"applying"`)
+		status["message"], _ = json.Marshal("配備一式を更新しています")
+		data, _ = json.Marshal(status)
+	}
+	response.Body = io.NopCloser(bytes.NewReader(data))
+	response.ContentLength = int64(len(data))
+	return response, nil
 }

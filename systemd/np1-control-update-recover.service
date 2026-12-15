@@ -13,7 +13,7 @@ ExecStartPre=/bin/chmod 0700 /run/np1-control-update-recover/ncc-updater
 ExecStart=/run/np1-control-update-recover/ncc-updater --mode update-recover
 ExecStartPost=/bin/rm -f /run/np1-control-update-recover/ncc-updater
 RemainAfterExit=yes
-TimeoutStartSec=45
+TimeoutStartSec=6min
 UMask=0077
 
 [Install]

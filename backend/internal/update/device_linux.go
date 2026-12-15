@@ -70,10 +70,14 @@ func (d device) listen() (*net.UnixListener, error) {
 }
 
 func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
-	if !validURL(address, false) || limit < 1 || limit > maxPlate {
+	if !validURL(address, false) || limit < 1 || limit > maxFull {
 		return errors.New("更新ファイルを取得できません")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	timeout := 2 * time.Minute
+	if limit > maxPlate {
+		timeout = 12 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	bin, err := os.Executable()
 	if err != nil {
@@ -99,7 +103,7 @@ func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64,
 }
 
 func Fetch(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
-	if os.Geteuid() == 0 || limit < 1 || limit > maxPlate {
+	if os.Geteuid() == 0 || limit < 1 || limit > maxFull {
 		return errors.New("invalid update fetch invocation")
 	}
 	dialer := &net.Dialer{Timeout: 12 * time.Second}
@@ -531,4 +535,17 @@ func (d device) recover(ctx context.Context, restart bool) error {
 	return durableJSON(d.file("state.json"), s)
 }
 
-func Recover(ctx context.Context) error { return (device{base: baseDir}).recover(ctx, false) }
+func Recover(ctx context.Context) error {
+	d := device{base: baseDir}
+	if _, err := os.Lstat(d.file(fullMarker)); err == nil {
+		lock, err := d.lock()
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		return d.restoreFull(ctx, unitDir, false)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return d.recover(ctx, false)
+}
