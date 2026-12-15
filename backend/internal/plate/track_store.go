@@ -61,6 +61,9 @@ func (s *Store) storeTrack(d Detection, settings Settings, reading Reading, qual
 	span := d.Track
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleted(span.ID) {
+		return Outcome{Skipped: "deleted"}, nil
+	}
 	if !s.encountersLoaded {
 		// Restore active identities once when the Web process restarts while
 		// the sensor is still emitting snapshots. Restore all their members.
@@ -88,6 +91,11 @@ func (s *Store) storeTrack(d Detection, settings Settings, reading Reading, qual
 			}
 			if !missing {
 				break
+			}
+		}
+		for id := range byID {
+			if s.deleted(id) {
+				delete(byID, id)
 			}
 		}
 		for _, repaired := range repairFastFragmentEncounters(byID) {

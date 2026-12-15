@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {computed,nextTick,onMounted,onUnmounted,ref,watch} from 'vue'
-import {AlertTriangle,CheckCircle2,ChevronDown,Cloud,ExternalLink,MapPin,RefreshCw,RotateCcw,Search,Upload,UserPlus} from '@lucide/vue'
+import {AlertTriangle,CheckCircle2,ChevronDown,Cloud,Download,ExternalLink,MapPin,RefreshCw,RotateCcw,Search,Upload,UserPlus} from '@lucide/vue'
 import {api} from '../services/api'
 import {VectorMap,collection,feature,type LatLon} from '../services/vector-map'
 import {jstDay,plateSerial,type NumberShareSighting,type NumberShareSightings,type NumberShareStatus,type NumberShareUpload,type NumberShareVehicle,type NumberShareVehicles} from '../services/plate'
@@ -10,6 +10,12 @@ const endpoint=ref(''),enabled=ref(false),key=ref(''),showKey=ref(false),clearKe
 const managementURL=ref(''),adminKey=ref(''),showAdminKey=ref(false),clearAdminKey=ref(false)
 const userHandle=ref(''),bootstrapKey=ref(''),showBootstrapKey=ref(false),registering=ref(false)
 const vehicleQuery=ref(''),serial=ref(''),category=ref('')
+const exportFrom=ref(jstDay(-6)),exportTo=ref(jstDay(0))
+const exportURL=computed(()=>{
+ const span=Date.parse(exportTo.value)-Date.parse(exportFrom.value)
+ if(!(span>=0&&span<=366*86400000))return ''
+ return '/api/v1/plate/records/export?'+new URLSearchParams({from:exportFrom.value,to:exportTo.value})
+})
 const uploadFrom=ref(jstDay(-6)),uploadTo=ref(jstDay(0)),uploading=ref(false)
 const loading=ref(false),saving=ref(false),checking=ref(false),error=ref(''),notice=ref(''),syncedAt=ref(''),online=ref(true)
 const configOpen=ref(true)
@@ -123,6 +129,15 @@ onUnmounted(()=>{if(statusTimer)clearInterval(statusTimer);map?.destroy()})
    </div>
   </section>
 
+  <section class="panel share-vehicles">
+   <div class="panel-head"><h2>登録車両を検索</h2></div>
+   <div class="share-panel-body">
+   <div class="plate-toolbar"><label class="plate-search">地域・コメント<input v-model="vehicleQuery" type="search" placeholder="部分一致"></label><label>一連指定番号<input v-model="serial" placeholder="12-34"></label><label>カテゴリ<select v-model="category"><option value="">すべて</option><option v-for="value in categories" :key="value">{{value}}</option></select></label><button class="secondary compact" :disabled="!status?.config.keyConfigured" @click="searchVehicles"><Search :size="14"/>検索</button></div>
+   <div class="share-vehicle-grid"><article v-for="vehicle in vehicles" :key="vehicle.id"><strong>{{display(vehicle)}}</strong><span>{{vehicle.category}} · 検知 {{vehicle.sightings}}回 · 最終 {{time(vehicle.last_seen)}}</span><p v-if="vehicle.comment">{{vehicle.comment}}</p></article></div>
+   <p v-if="!vehicles.length" class="plate-empty">条件に一致する登録車両はありません。</p>
+   </div>
+  </section>
+
   <section class="panel share-queue">
    <div class="panel-head"><h2>送信状況</h2><button class="text-button" @click="loadStatus"><RefreshCw :size="14"/>更新</button></div>
    <div class="share-panel-body">
@@ -142,12 +157,17 @@ onUnmounted(()=>{if(statusTimer)clearInterval(statusTimer);map?.destroy()})
    </div>
   </section>
 
-  <section class="panel share-vehicles">
-   <div class="panel-head"><h2>登録車両を検索</h2></div>
+  <section class="panel share-export">
+   <div class="panel-head"><h2><Download :size="18"/>期間を指定してエクスポート</h2></div>
    <div class="share-panel-body">
-   <div class="plate-toolbar"><label class="plate-search">地域・コメント<input v-model="vehicleQuery" type="search" placeholder="部分一致"></label><label>一連指定番号<input v-model="serial" placeholder="12-34"></label><label>カテゴリ<select v-model="category"><option value="">すべて</option><option v-for="value in categories" :key="value">{{value}}</option></select></label><button class="secondary compact" :disabled="!status?.config.keyConfigured" @click="searchVehicles"><Search :size="14"/>検索</button></div>
-   <div class="share-vehicle-grid"><article v-for="vehicle in vehicles" :key="vehicle.id"><strong>{{display(vehicle)}}</strong><span>{{vehicle.category}} · 検知 {{vehicle.sightings}}回 · 最終 {{time(vehicle.last_seen)}}</span><p v-if="vehicle.comment">{{vehicle.comment}}</p></article></div>
-   <p v-if="!vehicles.length" class="plate-empty">条件に一致する登録車両はありません。</p>
+    <div class="plate-toolbar">
+     <label>開始日<input v-model="exportFrom" type="date" :max="exportTo"></label>
+     <label>終了日<input v-model="exportTo" type="date" :min="exportFrom"></label>
+     <a v-if="exportURL" class="primary compact" :href="exportURL" download><Download :size="14"/>この期間をエクスポート</a>
+     <button v-else class="primary compact" disabled>この期間をエクスポート</button>
+    </div>
+    <p v-if="!exportURL" class="plate-list-error" role="alert">開始日と終了日を確認し、366日以内の期間を選んでください。</p>
+    <p class="hint">本体の検出記録、保存画像、位置、走行軌跡、録画ファイル名と再生位置をZIPで保存します。動画本体は含みません。NumberShareへの送信はありません。</p>
    </div>
   </section>
  </div>

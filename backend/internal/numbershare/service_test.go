@@ -456,3 +456,32 @@ func TestCheckKeepsUsingDeviceKeyWhenAdminKeyIsConfigured(t *testing.T) {
 		t.Fatalf("check = %+v, %v", identity, err)
 	}
 }
+
+func TestReconcileLocalEdit(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir, http.DefaultClient)
+	configureTest(t, s, "https://share.example/api/")
+	a, b, c := testRecord(time.Now()), testRecord(time.Now()), testRecord(time.Now())
+	b.ID = "record-2"
+	c.ID = "record-3"
+	for _, r := range []plate.Record{a, b, c} {
+		if err := s.Enqueue(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Reading.Number = "5678"
+	if err := s.ReconcileLocalEdit([]string{a.ID, b.ID}, &a); err != nil {
+		t.Fatal(err)
+	}
+	s = New(dir, http.DefaultClient)
+	if len(s.queue) != 2 || s.queue[1].RecordID != a.ID || s.queue[0].RecordID != c.ID {
+		t.Fatalf("queue: %+v", s.queue)
+	}
+	s.inflight = s.queue[0].EventID
+	if err := s.ReconcileLocalEdit([]string{a.ID, c.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.queue) != 1 || s.queue[0].RecordID != c.ID {
+		t.Fatal("in-flight item changed")
+	}
+}

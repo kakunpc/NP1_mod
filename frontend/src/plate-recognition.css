@@ -89,10 +89,33 @@
 
 .plate-list { display: grid; align-content: start; gap: 8px; max-height: 640px; overflow-y: auto; padding-right: 4px; min-width: 0; }
 /* Each record: the plate drawn like a Japanese number plate on the left, details and actions on the right. */
-.plate-item { --plate-w: 132px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); min-width: 0; }
+.plate-item { --plate-w: 132px; display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); min-width: 0; }
 .plate-item.hit { background: var(--plate-hit-soft); border-color: var(--plate-hit-border); border-left: 5px solid var(--plate-hit); }
 .plate-item.shared-danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); border-left: 5px solid var(--danger); }
-.plate-item.selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+.plate-item.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+.plate-item.checked { background: color-mix(in srgb, var(--accent) 9%, var(--paper)); }
+.plate-pick { display:grid; place-items:center; min-height:40px; cursor:pointer; }
+.plate-pick input { width:18px; height:18px; min-height:0; margin:0; accent-color:var(--accent); cursor:pointer; }
+.plate-delete { color:var(--muted); align-self:start; }
+.plate-delete:hover { color:var(--danger); background:var(--danger-soft); }
+.plate-merged { color:var(--accent); font-weight:600; }
+.plate-selection { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; padding:8px 12px; margin:0 0 12px; border-radius:8px; font-size:13px; background:var(--paper); border:1px solid var(--accent); }
+.plate-selection .primary { margin-left:auto; }
+.plate-list { container-type:inline-size; }
+@container (max-width: 480px) {
+ .plate-list .plate-item { grid-template-columns:auto minmax(0,1fr) auto; gap:6px 10px; }
+ .plate-item-info { grid-row:2; grid-column:1 / -1; }
+ .plate-list .plate-item-visual { flex-wrap:wrap; }
+ .plate-list .plate-delete { align-self:center; }
+}
+@container (max-width: 290px) {
+ .plate-list .plate-item { column-gap:5px; padding-inline:6px; --plate-w:108px; }
+ .plate-list .plate-thumbnail { width:48px; flex-shrink:0; }
+ .plate-list .plate-delete { width:30px; min-width:30px; }
+}
+@media(max-width:1100px) {
+ .plate-selection { position:sticky; bottom:8px; top:8px; z-index:4; }
+}
 .plate-item-visual { display: flex; align-items: center; gap: 6px; }
 .plate-item-main { display: block; padding: 0; background: transparent; border-radius: 7px; min-height: 44px; }
 .plate-thumbnail { position: relative; overflow: hidden; width: clamp(48px, calc(var(--plate-w) * .58), 96px); padding: 0; border: 0; border-radius: 5px; background: var(--map-bg); }
@@ -222,7 +245,7 @@
 .share-config .hint { margin: 12px 0 0; }
 .share-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }
 .share-management-link { color: var(--text); text-decoration: none; }
-.share-upload .hint { margin: 12px 0 0; }
+.share-upload .hint, .share-export .hint { margin: 12px 0 0; }
 .share-counts { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 14px; }
 .share-counts div { min-width: 100px; padding: 10px 14px; border-radius: 7px; background: var(--soft); }
 .share-counts dt { font-size: 11px; color: var(--muted); }

@@ -136,6 +136,8 @@ func (s *Server) registerNumberShare() {
 			fail(w, http.StatusBadRequest, "INVALID_PERIOD", "アップロード期間を指定してください")
 			return
 		}
+		s.plates.sharingMu.Lock()
+		defer s.plates.sharingMu.Unlock()
 		records, err := s.plates.store.ListAll(plate.Query{From: body.From, To: body.To})
 		if err != nil {
 			fail(w, http.StatusBadRequest, "INVALID_PERIOD", err.Error())

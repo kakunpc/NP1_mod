@@ -1014,8 +1014,63 @@ paths:
         - {name: q, in: query, schema: {type: string}, description: 地名・分類番号・ひらがな・番号の部分一致（全角/カタカナは正規化）}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 5000}}
       responses:
-        '200': {description: 'records[{record, imageAvailable}], truncated, reason。recordはid, firstSeen, lastSeen, sightings, reading, display, location?, box[x,y,w,h], matches[], imageId?, imageNote?, speech?（requested: 再生待ち、spoken: 本体で再生を完了、failed: 再生できず、unsupported: 発話の設定が無く発話していない）'}
+        '200': {description: 'records[{record, imageAvailable}], truncated, reason。recordはid, firstSeen, lastSeen, sightings, reading, display, location?, box[x,y,w,h], matches[], imageId?, imageNote?, mergedCount?（手動統合した元記録数）, mergedLocations?（統合元の位置）, speech?（requested: 再生待ち、spoken: 本体で再生を完了、failed: 再生できず、unsupported: 発話の設定が無く発話していない）'}
         '400': {description: 未知のquery・不正な期間}
+  /plate/records/merge:
+    post:
+      summary: 選択した検出記録を統合
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [records]
+              properties:
+                records:
+                  type: array
+                  minItems: 2
+                  maxItems: 200
+                  items: {$ref: '#/components/schemas/PlateEditTarget'}
+      responses:
+        '200': {description: record（統合結果）と任意のwarning}
+        '400': {description: リクエスト形式が不正}
+        '409': {description: 選択が無効、重複または一覧から変更済み}
+        '503': {description: 編集情報または記録の読み書きに失敗}
+  /plate/records/delete:
+    post:
+      summary: 検出記録と保存画像を削除
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [records]
+              properties:
+                records:
+                  type: array
+                  minItems: 1
+                  maxItems: 1
+                  items: {$ref: '#/components/schemas/PlateEditTarget'}
+      responses:
+        '200': {description: 削除済み。ファイル消去や送信待ちの整理に失敗した場合はwarningを返す}
+        '400': {description: リクエスト形式が不正}
+        '409': {description: 選択が無効、重複または一覧から変更済み}
+        '503': {description: 編集情報または記録の読み書きに失敗}
+  /plate/records/export:
+    get:
+      summary: 期間内の検出記録・保存画像・走行軌跡・録画情報をZIPで取得
+      description: 日本時間の検出開始日で抽出。manifest.json、records.json、保存されたJPEGを含む。動画本体は含まない。
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: string, format: date}}
+        - {name: to, in: query, required: true, schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: 日付範囲の全件を含むZIP
+          content: {application/zip: {schema: {type: string, format: binary}}}
+        '400': {description: 期間が不正}
+        '503': {description: 記録を読み取れない}
   /plate/speech:
     get:
       summary: 発話の準備状態（音声の生成、条件ごとの準備、選べる声）
@@ -1103,6 +1158,13 @@ paths:
         '404': {description: 画像なし、または保存期間・容量上限で削除済み}
 components:
   schemas:
+    PlateEditTarget:
+      type: object
+      required: [id, day]
+      properties:
+        id: {type: string, pattern: '^[a-z0-9-]{8,48}$'}
+        day: {type: string, format: date, description: firstSeenの日本時間での日付}
+        mergedCount: {type: integer, minimum: 0, default: 0, description: 一覧のmergedCount。未統合なら0}
     PlateRule:
       type: object
       additionalProperties: false

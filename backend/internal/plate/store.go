@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/np1-control-center/ncc/internal/config"
 )
 
 // Match is a rule snapshot stored with the record so later rule edits do not
@@ -37,25 +39,28 @@ const (
 )
 
 type Record struct {
-	Source         string    `json:"source,omitempty"`
-	ImageWidth     int       `json:"imageWidth,omitempty"`
-	ImageHeight    int       `json:"imageHeight,omitempty"`
-	ID             string    `json:"id"`
-	EncounterID    string    `json:"encounterId,omitempty"` // root track assigned when recording a returned vehicle
-	FirstSeen      time.Time `json:"firstSeen"`
-	LastSeen       time.Time `json:"lastSeen"`
-	Sightings      int       `json:"sightings"`
-	Reading        Reading   `json:"reading"`
-	Display        string    `json:"display"`
-	Location       *Location `json:"location,omitempty"`
-	Box            [4]int    `json:"box"`
-	Matches        []Match   `json:"matches"`
-	ImageID        string    `json:"imageId,omitempty"`
-	ImageQuality   int       `json:"imageQuality,omitempty"`
-	EvidenceReads  int       `json:"evidenceReads,omitempty"`
-	MobileRevision int       `json:"mobileRevision,omitempty"`
-	ImageNote      string    `json:"imageNote,omitempty"`
-	Speech         string    `json:"speech,omitempty"`
+	Source          string     `json:"source,omitempty"`
+	ImageWidth      int        `json:"imageWidth,omitempty"`
+	ImageHeight     int        `json:"imageHeight,omitempty"`
+	ID              string     `json:"id"`
+	EncounterID     string     `json:"encounterId,omitempty"` // root track assigned when recording a returned vehicle
+	FirstSeen       time.Time  `json:"firstSeen"`
+	LastSeen        time.Time  `json:"lastSeen"`
+	Sightings       int        `json:"sightings"`
+	Reading         Reading    `json:"reading"`
+	Display         string     `json:"display"`
+	Location        *Location  `json:"location,omitempty"`
+	Box             [4]int     `json:"box"`
+	Matches         []Match    `json:"matches"`
+	ImageID         string     `json:"imageId,omitempty"`
+	ImageQuality    int        `json:"imageQuality,omitempty"`
+	EvidenceReads   int        `json:"evidenceReads,omitempty"`
+	MobileRevision  int        `json:"mobileRevision,omitempty"`
+	ImageNote       string     `json:"imageNote,omitempty"`
+	Speech          string     `json:"speech,omitempty"`
+	MergedLocations []Location `json:"mergedLocations,omitempty"`
+	MergedCount     int        `json:"mergedCount,omitempty"`
+	sources         []Record
 	// votes records distinct frames per field value while the record is open.
 	votes map[string]map[string]string
 }
@@ -92,6 +97,8 @@ type Store struct {
 	clock            func() time.Time
 	started          time.Time
 	encountersLoaded bool
+	editMu           sync.Mutex
+	edits            map[string]manualEdit
 	mu               sync.Mutex
 	open             map[string]*Record
 	cand             map[string]*Record // provisional: not yet seen MinSightings times
@@ -104,7 +111,9 @@ func NewStore(dir string) *Store {
 // NewStoreWithExternalImages saves one representative frame for each recorded
 // plate when a separate image directory has been configured.
 func NewStoreWithExternalImages(dir, imageDir string) *Store {
-	return &Store{dir: dir, externalImages: imageDir, clock: time.Now, started: time.Now(), open: map[string]*Record{}, cand: map[string]*Record{}}
+	s := &Store{dir: dir, externalImages: imageDir, clock: time.Now, started: time.Now(), open: map[string]*Record{}, cand: map[string]*Record{}}
+	s.loadEdits()
+	return s
 }
 
 func (s *Store) recordsDir() string { return filepath.Join(s.dir, "records") }
@@ -553,9 +562,14 @@ func (s *Store) list(q Query, capped bool) ([]Record, bool, error) {
 	for _, r := range s.open {
 		byID[r.ID] = *r
 	}
+	edits := s.edits
 	s.mu.Unlock()
+	rows, err := s.projectEdits(byID, q, edits)
+	if err != nil {
+		return nil, false, err
+	}
 	out := []Record{}
-	for _, r := range projectEncounters(byID) {
+	for _, r := range rows {
 		if q.accepts(r) {
 			out = append(out, r)
 		}
@@ -649,6 +663,8 @@ func (s *Store) Usage() Usage {
 // Prune applies the retention period to records and images and keeps the
 // image store under its quota by deleting the oldest images first.
 func (s *Store) Prune(settings Settings) (int, error) {
+	s.editMu.Lock()
+	defer s.editMu.Unlock()
 	now := s.clock()
 	cutoff := Day(now.AddDate(0, 0, -settings.RetentionDays))
 	removed := 0
@@ -682,6 +698,18 @@ func (s *Store) Prune(settings Settings) (int, error) {
 	for i := 0; total > quota && i < len(kept); i++ {
 		remove(kept[i].path)
 		total -= kept[i].size
+	}
+	if first == nil {
+		s.mu.Lock()
+		keep := retainedEdits(s.edits, cutoff)
+		if len(keep) != len(s.edits) {
+			if err := config.Atomic(s.editPath(), keep); err != nil {
+				first = err
+			} else {
+				s.edits = keep
+			}
+		}
+		s.mu.Unlock()
 	}
 	return removed, first
 }
