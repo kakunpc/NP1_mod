@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	Version       = "0.9.2"
-	bridgeVersion = "0.9.2"
+	Version       = "0.9.1"
+	bridgeVersion = "0.9.1"
 	Socket        = "/run/np1-control-update/control.sock"
 	manifestName  = "np1cc-update.json"
 	sigName       = "np1cc-update.json.sig"

@@ -165,12 +165,12 @@ def main() -> None:
         parser.error('expected an Ed25519 signing key')
     version = json.loads((ROOT / 'frontend/package.json').read_bytes())['version']
     source = (ROOT / 'backend/internal/update/release.go').read_text(encoding='utf8')
-    # 0.8.7 through 0.9.1 cannot start full updates on some NP1 builds.
+    # 0.8.7 through 0.9.0 cannot start full updates on some NP1 builds.
     # Stage the signed executable first, then let its broker finish the same
     # signed deployment. Never use this two-stage path for later releases.
-    bridge = version == '0.9.2'
+    bridge = version == '0.9.1'
     if bridge and args.from_binary and (not args.full_update or args.full_transition or args.next_signing_key):
-        parser.error('0.9.2 requires --full-update without transitions')
+        parser.error('0.9.1 requires --full-update without transitions')
     if not re.fullmatch(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', version) or not re.search(rf'\bVersion\s*=\s*"{re.escape(version)}"', source):
         parser.error('frontend and backend release versions differ')
     bundle = ROOT / 'artifacts/ncc'
