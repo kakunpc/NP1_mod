@@ -474,7 +474,7 @@ func main() {
 		go watchdog(ctx, app.Healthy)
 		go app.Collect(ctx)
 		defer app.Close()
-		if e = api.ServeManagement(ctx, c, app.Handler()); e != nil {
+		if e = app.ServeManagement(ctx); e != nil {
 			log.Fatal(e)
 		}
 	default:

@@ -43,14 +43,14 @@ export function useTraffic(summary:()=>Summary){
   refreshVisible()
   timer=setInterval(refreshVisible,2000)
   document.addEventListener('visibilitychange',refreshVisible)
-  window.addEventListener('online',refreshVisible)
+  window.addEventListener('online',refreshTrafficNow)
   window.addEventListener('pageshow',refreshVisible)
  })
  onUnmounted(()=>{
   if(--users!==0)return
   clearInterval(timer)
   document.removeEventListener('visibilitychange',refreshVisible)
-  window.removeEventListener('online',refreshVisible)
+  window.removeEventListener('online',refreshTrafficNow)
   window.removeEventListener('pageshow',refreshVisible)
   inflight?.abort()
   inflight=undefined

@@ -9,6 +9,49 @@ info:
 servers:
   - url: /api/v1
 paths:
+  /settings/https:
+    get:
+      summary: 現在の接続元と本体IPに対応する証明書を確認
+      responses:
+        '200': {description: 'source、destination、sha256（未登録は空文字）。登録済みの場合はexpiresとnamesも返す。'}
+        '409': {description: ADB転送など直接の管理接続ではない}
+        '503': {description: 証明書の保存データを読み出せない}
+    put:
+      summary: 現在の接続に限って自己署名ルートとサーバー証明書を作成・再作成または停止
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [source, destination, expectedSHA256, enabled]
+              properties:
+                source: {type: string, description: GETで確認した接続元IP}
+                destination: {type: string, description: GETで確認した本体IP}
+                expectedSHA256: {type: string, description: GETで取得した現在のルート指紋。初回は空文字}
+                enabled: {type: boolean, description: trueで新規作成または再作成、falseで停止}
+      responses:
+        '200': {description: 変更後の状態。新しいTLS接続から反映}
+        '400': {description: 入力不正}
+        '403': {description: 管理者セッションまたはCSRF確認が必要}
+        '409': {description: 接続の変更、指紋の不一致または登録上限}
+        '500': {description: 作成・保存失敗}
+        '503': {description: 証明書の保存データを読み出せない}
+  /settings/https/root.cer:
+    get:
+      summary: 現在の接続用のルート公開証明書だけを取得
+      parameters:
+        - {name: sha256, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: DER形式のルート証明書
+          content:
+            application/x-x509-ca-cert:
+              schema: {type: string, format: binary}
+        '404': {description: 未登録または指紋不一致}
+        '409': {description: 直接の管理接続ではない}
+        '503': {description: 証明書の保存データを読み出せない}
   /nas-backup:
     get:
       summary: 常時・緊急録画のNAS設定と自動転送・現在ジョブの状態
