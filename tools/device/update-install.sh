@@ -138,4 +138,9 @@ test -S /run/np1-control-update/control.sock
 cmp bin/ncc "$BASE/bin/ncc-updater"
 cmp bin/ncc /run/np1-control-update/ncc-updater
 sync
+# The verified service no longer needs this transaction's temporary copy.
+trap - 0
+case "$BACKUP" in
+    "$BASE"/recovery/updater.??????) rm -rf -- "$BACKUP" ;;
+esac
 echo 'NP1CC updater installed. Public key, units, and control socket verified.'

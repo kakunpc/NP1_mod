@@ -89,13 +89,20 @@ func (d device) bootFull(ctx context.Context) error {
 	if !fileMatches(archive, m.Full.AssetSHA, m.Full.AssetSize) {
 		return errors.New("起動時の配備一式のハッシュが一致しません")
 	}
+	available, err := freeBytes(d.file("."))
+	if err != nil {
+		return err
+	}
+	if err = requireSpace(d.installBytes(m.Full), available); err != nil {
+		return err
+	}
 	z, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer z.Close()
 	const work = "/run/np1-control-update-recover"
-	entries, image, err := verifyFullImage(ctx, z, m, work)
+	entries, image, err := verifyFullImage(ctx, &z.Reader, m, work)
 	if err != nil {
 		return err
 	}
@@ -143,6 +150,10 @@ func (d device) recoverFullOnBoot(ctx context.Context) error {
 		var s state
 		if readJSON(d.file("state.json"), &s) == nil {
 			s.Result, s.Message = "error", "起動時の配備一式の更新に失敗しました"
+			var failure *spaceFailure
+			if errors.As(err, &failure) {
+				s.Message = failure.Error()
+			}
 			return durableJSON(d.file("state.json"), s)
 		}
 	}
@@ -177,7 +188,7 @@ func (d device) resumeFull(ctx context.Context) error {
 		defer cancel()
 		return errors.Join(err, d.restoreFull(recovery, unitDir, true))
 	}
-	if err := d.clearFull(); err != nil {
+	if err := d.commitFull(); err != nil {
 		return err
 	}
 	// Re-read the durable state after the transaction has left the boot path.

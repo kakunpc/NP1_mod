@@ -60,7 +60,7 @@ func startFullUnit(ctx context.Context, version string, legacy bool, run func(co
 		"--property=TimeoutStartSec=25min", "--property=RuntimeDirectory=" + fullUnit,
 		"--property=RuntimeDirectoryMode=0755", "--property=UMask=0077",
 		"--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
-		"--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun,
+		"--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun + " -/run/np1-control-update -" + sdMount,
 		fullAddressFamilies,
 		"/run/np1-control/ncc", "--mode", "update-full", "--update-target", version,
 		"--update-legacy=" + strconv.FormatBool(legacy),
@@ -120,6 +120,15 @@ func StartLegacyBridge(ctx context.Context) {
 		if current.FailedSHA == installed {
 			_ = os.Remove(legacyProgressFile)
 			return
+		}
+		// A failed companion must not look busy or repeatedly download the same ZIP.
+		if failure := readSpaceFailure(spaceFailurePath, Version, true); failure != nil {
+			available, err := freeBytes(d.file("."))
+			// A newly inserted card can cover the ZIP even if internal free space has not changed.
+			if err != nil || available < failure.Needed-failure.ArchiveSize || available < failure.Needed && !sdPresent() {
+				timer.Reset(retryInterval)
+				continue
+			}
 		}
 		launchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		if err := launchFull(launchCtx, Version, true); err != nil {
@@ -218,7 +227,14 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	if m.Full.retainsDetector() && !fileMatches(filepath.Join(d.base, retainedDetector), m.Full.Detector, maxPlate) {
 		return errors.New("既設の検出器がこの更新に対応していません")
 	}
-	return d.applyFull(ctx, item, s, oldBinary)
+	if err := os.Remove(spaceFailurePath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	err = d.applyFull(ctx, item, s, oldBinary)
+	if err != nil {
+		recordSpaceFailure(spaceFailurePath, version, legacy, err)
+	}
+	return err
 }
 
 func ownerUnitsOnOverlay() bool {
@@ -233,33 +249,6 @@ func ownerUnitsOnOverlay() bool {
 		}
 	}
 	return false
-}
-
-func (d device) downloadFull(ctx context.Context, item candidate, wifi bool) (*zip.ReadCloser, error) {
-	m := item.meta.Full
-	path := d.file("candidate-full.zip")
-	var disk unix.Statfs_t
-	var needed int64 = m.AssetSize + (32 << 20)
-	for _, f := range m.Files {
-		needed += f.Size
-	}
-	if err := unix.Statfs(d.file("."), &disk); err != nil || disk.Bavail < uint64(needed/int64(disk.Bsize)+1) {
-		return nil, errors.New("配備一式を更新する空き容量が足りません")
-	}
-	if err := durableFile(path, 0600, func(w io.Writer) error {
-		hash := sha256.New()
-		written := &countingWriter{Writer: io.MultiWriter(w, hash)}
-		if err := fetchChild(ctx, wifi, item.fullURL, m.AssetSize, written); err != nil {
-			return err
-		}
-		if written.n != m.AssetSize || fmt.Sprintf("%x", hash.Sum(nil)) != m.AssetSHA {
-			return errors.New("配備一式のダウンロードを検証できません")
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return zip.OpenReader(path)
 }
 
 func fullMembers(zipFile *zip.Reader, m *fullManifest) (map[string]*zip.File, error) {
@@ -438,7 +427,7 @@ func installFullFile(dest fullDestination, zipFile *zip.File, spec fullFile, uid
 		}
 		return nil
 	}
-	if st, err := os.Lstat(dest.path); err == nil && st.Mode().Perm() == dest.mode && fileMatches(dest.path, spec.SHA, spec.Size) {
+	if matchesDestination(dest, spec) {
 		return nil
 	}
 	if err := durableFile(dest.path, dest.mode, func(w io.Writer) error { return writeFullMember(w, zipFile, spec) }); err != nil {
@@ -574,20 +563,24 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 	}
 	keepArchive := false
 	defer func() {
-		if !keepArchive {
+		if !keepArchive && !zipFile.onSD {
 			_ = os.Remove(d.file("candidate-full.zip"))
 		}
 	}()
 	defer zipFile.Close()
-	entries, image, err := verifyFullImage(ctx, zipFile, m, fullRun)
+	entries, image, err := verifyFullImage(ctx, zipFile.Reader, m, fullRun)
 	if err != nil {
-		return err
+		log.Printf("verifying full archive: %v", err)
+		return archiveFailure(err, zipFile.onSD)
 	}
 	active, err := fullActiveUnits(ctx, m.Full.Files)
 	if err != nil {
 		return err
 	}
 	if d.recorderNeedsBoot(m) {
+		if zipFile.onSD {
+			return errors.New("録画連携の構成が更新中に変わりました")
+		}
 		if sourceBinary != d.binary() {
 			return errors.New("互換更新の途中では録画連携を変更できません")
 		}
@@ -618,11 +611,11 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 		}
 		return err
 	}
-	return d.clearFull()
+	return d.commitFull()
 }
 
-func verifyFullImage(ctx context.Context, zipFile *zip.ReadCloser, m manifest, work string) (map[string]*zip.File, fullFile, error) {
-	entries, err := fullMembers(&zipFile.Reader, m.Full)
+func verifyFullImage(ctx context.Context, zipFile *zip.Reader, m manifest, work string) (map[string]*zip.File, fullFile, error) {
+	entries, err := fullMembers(zipFile, m.Full)
 	if err != nil {
 		return nil, fullFile{}, err
 	}
@@ -767,6 +760,14 @@ func (d device) fullRecoveryPath(units, name string) bool {
 	return fullPathAllowed(name) || managedDataPath(name)
 }
 
+func (d device) commitFull() error {
+	if err := d.clearFull(); err != nil {
+		return err
+	}
+	d.prunePrevious()
+	return nil
+}
+
 func (d device) clearFull() error {
 	if err := os.Remove(d.file(fullMarker)); err != nil {
 		return err
@@ -774,9 +775,12 @@ func (d device) clearFull() error {
 	if err := syncDir(d.file(".")); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(d.file("full-backup"))
-	_ = os.Remove(d.file(fullBootPlan))
-	_ = os.Remove(d.file("candidate-full.zip"))
+	if err := os.RemoveAll(d.file("full-backup")); err != nil {
+		log.Printf("removing completed update backup: %v", err)
+	}
+	if err := d.cancelFullBoot(); err != nil {
+		log.Printf("removing completed update archive: %v", err)
+	}
 	return nil
 }
 

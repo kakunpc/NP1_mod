@@ -92,6 +92,11 @@ func (d *daemon) statusLocked() status {
 	if s.Pending != nil {
 		view.PendingVersion = s.Pending.Version
 	}
+	if s.Result == "applying" && s.Latest != nil && d.phase == "" {
+		if failure := readSpaceFailure(spaceFailurePath, s.Latest.Version, false); failure != nil {
+			view.Result, view.Message = "error", failure.Error()
+		}
+	}
 	var full fullBootQueue
 	if readJSON(d.dev.file(fullBootPlan), &full) == nil {
 		view.PendingVersion = full.Version
@@ -415,11 +420,25 @@ func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 		return err
 	}
 	if m.Full != nil {
+		available, err := freeBytes(d.dev.file("."))
+		if err == nil {
+			err = requireSpace(d.dev.installBytes(m.Full), available)
+		}
+		if err != nil {
+			next.Pending = nil
+			return err
+		}
+		if err := os.Remove(spaceFailurePath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		if err := launchFull(ctx, m.Version, false); err != nil {
 			return err
 		}
 		next.Pending = nil
 		next.NextCheck = time.Now().Add(checkInterval)
+		if next.Latest == nil || next.Latest.Version != m.Version {
+			next.Latest = &candidate{Version: m.Version, Size: m.Full.AssetSize}
+		}
 		next.Result, next.Message = "applying", "配備一式の更新を開始しました"
 		return nil
 	}

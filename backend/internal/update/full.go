@@ -3,6 +3,7 @@ package update
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"regexp"
@@ -116,4 +117,54 @@ func validFullManifest(m manifest) bool {
 
 func (p *fullManifest) retainsDetector() bool {
 	return !slices.ContainsFunc(p.Files, func(file fullFile) bool { return file.Path == retainedDetector })
+}
+
+// The transient worker exits independently of the updater's cached status.
+// Store only byte counts and the target in the updater runtime directory.
+const spaceFailurePath = "/run/np1-control-update/space-failure.json"
+
+type spaceFailure struct {
+	Version           string
+	Legacy            bool
+	Needed, Available int64
+	ArchiveSize       int64
+	Kind              string
+}
+
+func (e *spaceFailure) Error() string {
+	switch e.Kind {
+	case "sd-full":
+		return "更新失敗：SDカードの空き容量が不足しました。空き容量を確保してください。"
+	case "internal-full":
+		return "更新失敗：内部ストレージの空き容量が不足しました。空き容量を確保してください。"
+	case "archive":
+		return "更新失敗：配備ファイルを取得・検証できませんでした。通信と保存先を確認してください。"
+	}
+	const mib = 1 << 20
+	return fmt.Sprintf("更新失敗：内部ストレージの空き容量が不足しています（必要 %d MiB、空き %d MiB、不足 %d MiB）。空き容量を確保してください。", (e.Needed+mib-1)/mib, e.Available/mib, (e.Needed-e.Available+mib-1)/mib)
+}
+
+func readSpaceFailure(path, version string, legacy bool) *spaceFailure {
+	data, err := os.ReadFile(path)
+	var failure spaceFailure
+	if err != nil || json.Unmarshal(data, &failure) != nil || failure.Version != version || failure.Legacy != legacy {
+		return nil
+	}
+	switch failure.Kind {
+	case "sd-full", "internal-full", "archive":
+	case "":
+		if failure.Available < 0 || failure.Needed <= failure.Available || failure.Needed > 4<<30 || failure.ArchiveSize < 0 || failure.ArchiveSize > maxFull {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return &failure
+}
+
+func LegacySpaceFailure(version string) string {
+	if failure := readSpaceFailure(spaceFailurePath, version, true); failure != nil {
+		return failure.Error()
+	}
+	return ""
 }

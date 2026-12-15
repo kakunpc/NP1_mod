@@ -217,7 +217,10 @@ func fileHash(path string, limit int64) (string, error) {
 
 func (d device) stage(ctx context.Context, fetch downloadFunc, wifiOnly bool, item candidate) error {
 	m := item.meta
-	var disk unix.Statfs_t
+	available, err := freeBytes(d.file("."))
+	if err != nil {
+		return err
+	}
 	required := m.AssetSize + 2*m.BinarySize + maxBinary + (8 << 20)
 	if m.Plate != nil {
 		required += m.Plate.AssetSize + maxPlate
@@ -225,8 +228,8 @@ func (d device) stage(ctx context.Context, fetch downloadFunc, wifiOnly bool, it
 			required += 2 * file.Size
 		}
 	}
-	if err := unix.Statfs(d.file("."), &disk); err != nil || disk.Bavail < uint64((required+int64(disk.Bsize)-1)/int64(disk.Bsize)) {
-		return errors.New("本体の更新用空き容量が足りません")
+	if err := requireSpace(required, available); err != nil {
+		return err
 	}
 	compressed, err := os.CreateTemp(d.file("."), ".download-*")
 	if err != nil {
@@ -445,7 +448,22 @@ func (d device) apply(ctx context.Context, m manifest) error {
 		}
 		return errors.New("更新後の検証に失敗したため直前の版に戻しました")
 	}
-	return d.clearTransaction()
+	if err := d.clearTransaction(); err != nil {
+		return err
+	}
+	// Old launchers need the source image until the companion finishes.
+	if m.Version != bridgeVersion {
+		d.prunePrevious()
+	}
+	return nil
+}
+
+// The transaction marker must be durably removed before its recovery image.
+// Never convert a verified installation into a failed update on cleanup errors.
+func (d device) prunePrevious() {
+	if err := os.Remove(d.file("previous.ncc")); err != nil && !os.IsNotExist(err) {
+		log.Printf("removing previous NP1CC executable: %v", err)
+	}
 }
 
 func (d device) switchAndVerify(ctx context.Context, m manifest, before []byte, txn transaction, plateStage string) error {
