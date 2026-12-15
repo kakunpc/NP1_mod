@@ -17,18 +17,19 @@ import (
 )
 
 const (
-	Version      = "0.9.1"
-	Socket       = "/run/np1-control-update/control.sock"
-	manifestName = "np1cc-update.json"
-	sigName      = "np1cc-update.json.sig"
-	assetName    = "np1cc-update-linux-arm64.gz"
-	plateName    = "np1cc-update-plate.zip"
-	fullName     = "np1cc-update-full.zip"
-	maxMetadata  = 64 << 10
-	maxBinary    = 48 << 20
-	maxAsset     = 32 << 20
-	maxPlate     = 96 << 20
-	maxFull      = 384 << 20
+	Version       = "0.9.2"
+	bridgeVersion = "0.9.2"
+	Socket        = "/run/np1-control-update/control.sock"
+	manifestName  = "np1cc-update.json"
+	sigName       = "np1cc-update.json.sig"
+	assetName     = "np1cc-update-linux-arm64.gz"
+	plateName     = "np1cc-update-plate.zip"
+	fullName      = "np1cc-update-full.zip"
+	maxMetadata   = 64 << 10
+	maxBinary     = 48 << 20
+	maxAsset      = 32 << 20
+	maxPlate      = 96 << 20
+	maxFull       = 384 << 20
 )
 
 var (
@@ -53,6 +54,8 @@ type manifest struct {
 	BinarySHA  string         `json:"binarySha256"`
 	Plate      *plateManifest `json:"plate,omitempty"`
 	Full       *fullManifest  `json:"full,omitempty"`
+	// Old launchers must install the fixed binary before starting the full job.
+	BridgeFull *fullManifest `json:"bridgeFull,omitempty"`
 }
 
 type plateManifest struct {
@@ -113,6 +116,14 @@ func verifyManifest(raw, sig []byte, key ed25519.PublicKey) (manifest, error) {
 	}
 	if !(m.Schema == 1 && m.MinUpdater == 1 && m.Plate == nil || m.Schema == 2 && m.MinUpdater == 2 && validPlateManifest(m.Plate) && m.Full == nil) {
 		return m, errors.New("未対応の更新パッケージです")
+	}
+	// The signature covers both stages. Only the one compatibility release
+	// may use this field. Apply the normal full-package checks after decoding.
+	if m.BridgeFull != nil {
+		if m.Version != bridgeVersion || m.Schema != 1 || m.Full != nil || m.BridgeFull.Transition != nil {
+			return manifest{}, errors.New("互換更新の配備情報が不正です")
+		}
+		m.Full, m.BridgeFull = m.BridgeFull, nil
 	}
 	if m.Full != nil && (!validFullManifest(m) || !verifyKeyTransition(m, key)) {
 		return m, errors.New("配備一式の更新情報が不正です")
