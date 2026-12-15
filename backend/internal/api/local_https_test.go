@@ -27,7 +27,7 @@ func (c certificateConn) RemoteAddr() net.Addr { return c.src }
 
 func TestLocalHTTPS(t *testing.T) {
 	dir := t.TempDir()
-	s := New(config.Config{StateDir: dir, NetworkTrust: true})
+	s := New(config.Config{StateDir: dir, NetworkTrust: true, Listen: "192.0.2.1:443"})
 	defer s.Close()
 	s.tailnet.set("device.example.ts.net.")
 	const a = "192.0.2.10"
@@ -59,122 +59,159 @@ func TestLocalHTTPS(t *testing.T) {
 	}
 	change := func(src, expected string, enabled bool, code int) string {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{"source": src, "destination": dest, "expectedSHA256": expected, "enabled": enabled})
+		body, _ := json.Marshal(map[string]any{"expectedSHA256": expected, "enabled": enabled})
 		data := call(src, "", string(body), code)
 		var status struct {
-			SHA256          string
-			Key, Root, Leaf []byte
+			SHA256               string
+			Key, Root, Leaf, DER []byte
 		}
-		if err := json.Unmarshal(data, &status); err != nil || status.Key != nil || status.Root != nil || status.Leaf != nil {
+		if err := json.Unmarshal(data, &status); err != nil || status.Key != nil || status.DER != nil || status.Root != nil || status.Leaf != nil {
 			t.Fatal("invalid status")
 		}
 		return status.SHA256
 	}
 	if !bytes.Contains(call(a, "", "", 200), []byte(`"sha256":""`)) {
-		t.Fatal("a read must not enroll the client")
+		t.Fatal("read enrolled device")
 	}
-	call("127.0.0.1", "", "", 409)
-	call(b, "", `{"source":"192.0.2.10","destination":"192.0.2.1","expectedSHA256":"","enabled":true}`, 409)
+	call(b, "", `{"source":"192.0.2.10","destination":"192.0.2.1","expectedSHA256":"","enabled":true}`, 400)
 	first := change(a, "", true, 200)
-	second := change(b, "", true, 200)
-	if len(first) != 64 || len(second) != 64 || first == second {
-		t.Fatal("expected distinct roots")
+	if len(first) != 64 {
+		t.Fatal("missing root")
 	}
-	change(a, "", true, 409)
-	getRoot := func(src, fp string) *x509.Certificate {
+	change(b, "", true, 409)
+	if !bytes.Equal(call(a, "", "", 200), call(b, "", "", 200)) {
+		t.Fatal("client-specific status")
+	}
+	rootPath := "/root.cer?sha256=" + first
+	ca, err := x509.ParseCertificate(call(b, rootPath, "", 200))
+	if err != nil || !ca.IsCA || ca.CheckSignatureFrom(ca) != nil {
+		t.Fatal("invalid local root")
+	}
+	if !bytes.Equal(ca.Raw, call("127.0.0.1", rootPath, "", 200)) {
+		t.Fatal("root differs over ADB")
+	}
+	const other = "198.51.100.1"
+	addresses := map[string]bool{dest + ":443": true, other + ":443": true, "127.0.0.1:443": true, "203.0.113.1:80": true}
+	now := time.Now()
+	refresh := func(at time.Time) {
 		t.Helper()
-		root, err := x509.ParseCertificate(call(src, "/root.cer?sha256="+fp, "", 200))
-		if err != nil || !root.IsCA || root.CheckSignatureFrom(root) != nil {
-			t.Fatal("invalid local root")
+		if err := s.https.reconcile(s.managementSANs(addresses), at); err != nil {
+			t.Fatal(err)
 		}
-		return root
 	}
-	ca := getRoot(a, first)
-	call(b, "/root.cer?sha256="+first, "", 404)
-	caB := getRoot(b, second)
-	var reloaded localHTTPS
-	reloaded.init(dir)
-	route, _ := routeFor(a+":1234", dest+":443")
-	if reloaded.lookup(route).fingerprint() != first {
-		t.Fatal("root changed on restart")
+	refresh(now)
+	pair := s.https.pair
+	refresh(now.Add(time.Minute))
+	if pair == nil || pair != s.https.pair {
+		t.Fatal("unnecessary issuance")
+	}
+	for _, bad := range []string{a, b, "127.0.0.1", "203.0.113.1", "unknown.example"} {
+		if pair.Leaf.VerifyHostname(bad) == nil {
+			t.Fatal("unexpected SAN", bad)
+		}
 	}
 	fallback := new(tls.Certificate)
 	cfg := s.managementTLS(fallback)
 	selectPair := func(src, dst string) *tls.Certificate {
 		t.Helper()
 		c := certificateConn{nil, &net.TCPAddr{IP: net.ParseIP(src), Port: 54321}, &net.TCPAddr{IP: net.ParseIP(dst), Port: 443}}
-		pair, err := cfg.GetCertificate(&tls.ClientHelloInfo{Conn: c})
+		cert, err := cfg.GetCertificate(&tls.ClientHelloInfo{Conn: c})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return pair
+		return cert
 	}
-	if !cfg.SessionTicketsDisabled || selectPair("127.0.0.1", "127.0.0.1") != fallback || selectPair(a, "192.0.2.2") != fallback || selectPair("192.0.2.12", dest) != fallback {
-		t.Fatal("unexpected certificate fallback")
+	if selectPair(a, "127.0.0.1") != fallback || selectPair(a, "192.0.2.2") != fallback {
+		t.Fatal("unexpected fallback")
 	}
-	for _, tc := range []struct {
-		source, name string
-		root         *x509.Certificate
-	}{
-		{a, dest, ca}, {b, dest, caB}, {a, "device.example.ts.net", ca}, {a, "device", ca},
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	for _, tc := range []struct{ src, dst, name string }{
+		{a, dest, dest}, {b, dest, dest}, {a, other, other}, {b, other, "device.example.ts.net"}, {b, other, "device"},
 	} {
-		// Run a real handshake, including the no-SNI IP URL case.
 		server, client := net.Pipe()
-		c := certificateConn{server, &net.TCPAddr{IP: net.ParseIP(tc.source), Port: 30000}, &net.TCPAddr{IP: net.ParseIP(dest), Port: 443}}
-		roots := x509.NewCertPool()
-		roots.AddCert(tc.root)
+		c := certificateConn{server, &net.TCPAddr{IP: net.ParseIP(tc.src), Port: 30000}, &net.TCPAddr{IP: net.ParseIP(tc.dst), Port: 443}}
 		done := make(chan error, 1)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		go func() { done <- tls.Server(c, cfg).HandshakeContext(ctx) }()
-		err := tls.Client(client, &tls.Config{RootCAs: roots, ServerName: tc.name}).HandshakeContext(ctx)
+		conn := tls.Client(client, &tls.Config{RootCAs: roots, ServerName: tc.name})
+		err := conn.HandshakeContext(ctx)
+		serverErr := <-done
 		client.Close()
 		server.Close()
 		cancel()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = <-done; err != nil {
-			t.Fatal(err)
+		if serverErr != nil {
+			t.Fatal(serverErr)
+		}
+		if !conn.ConnectionState().PeerCertificates[0].Equal(pair.Leaf) {
+			t.Fatal("clients received different leaves")
 		}
 	}
-	if selectPair(a, dest).Leaf.CheckSignatureFrom(caB) == nil || selectPair(a, dest).Leaf.VerifyHostname(a) == nil {
-		t.Fatal("wrong root or SAN")
+	delete(addresses, other+":443")
+	addresses["203.0.113.2:443"] = true
+	s.tailnet.set("renamed.example.ts.net.")
+	refresh(now.Add(time.Hour))
+	updated := s.https.pair
+	if updated == pair || updated.Leaf.VerifyHostname(other) == nil || updated.Leaf.VerifyHostname("device.example.ts.net") == nil {
+		t.Fatal("stale SANs")
 	}
-	rotated := change(a, first, true, 200)
+	verify := func(cert *tls.Certificate, at time.Time) {
+		t.Helper()
+		for _, name := range []string{dest, "203.0.113.2", "renamed.example.ts.net", "renamed"} {
+			if _, err := cert.Leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: name, CurrentTime: at}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	verify(updated, now.Add(time.Hour))
+	later := now.Add(350 * 24 * time.Hour)
+	refresh(later)
+	if updated == s.https.pair {
+		t.Fatal("automatic renewal did not run")
+	}
+	verify(s.https.pair, later)
+	var reloaded localHTTPS
+	reloaded.init(dir)
+	if reloaded.root.fingerprint() != first {
+		t.Fatal("root changed on restart")
+	}
+	if err := reloaded.reconcile(s.managementSANs(addresses), later); err != nil {
+		t.Fatal(err)
+	}
+	verify(reloaded.pair, later)
+	refresh(now.AddDate(6, 0, 0))
+	if selectPair(b, dest) != fallback || s.https.root.fingerprint() != first {
+		t.Fatal("expired root silently replaced or used")
+	}
+	rotated := change(b, first, true, 200)
 	if rotated == first || rotated == "" {
 		t.Fatal("rotation failed")
 	}
-	call(a, "/root.cer?sha256="+first, "", 404)
+	call(a, rootPath, "", 404)
+	change(a, first, false, 409)
 	change(a, rotated, false, 200)
-	if selectPair(a, dest) != fallback || selectPair(b, dest) == fallback {
-		t.Fatal("stop affected another client")
+	if selectPair(a, dest) != fallback || selectPair(b, dest) != fallback {
+		t.Fatal("stop did not affect all clients")
+	}
+	var stopped localHTTPS
+	stopped.init(dir)
+	if stopped.unavailable || stopped.root != nil {
+		t.Fatal("stop not persisted")
 	}
 }
 
-func TestLocalHTTPSInvalidStateAndExpiry(t *testing.T) {
+func TestLocalHTTPSInvalidState(t *testing.T) {
 	dir := t.TempDir()
-	s := new(Server)
-	s.https.init(dir)
-	route, ok := routeFor("[::ffff:192.0.2.20]:8888", "192.0.2.1:443")
-	if !ok || route.Source.String() != "192.0.2.20" {
-		t.Fatal("IPv4 mapping")
-	}
-	p, err := newLocalCertificate(route.Destination, nil, time.Now().Add(-400*24*time.Hour))
-	if err != nil {
+	var m localHTTPS
+	m.init(dir)
+	if err := os.WriteFile(m.path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s.https.entries[route.id()] = p
-	c := certificateConn{nil, &net.TCPAddr{IP: route.Source.AsSlice()}, &net.TCPAddr{IP: route.Destination.AsSlice()}}
-	fallback := new(tls.Certificate)
-	got, _ := s.managementTLS(fallback).GetCertificate(&tls.ClientHelloInfo{Conn: c})
-	if got != fallback {
-		t.Fatal("expired pair used")
-	}
-	if err = os.WriteFile(s.https.path, []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s.https.init(dir)
-	if s.https.entries != nil {
-		t.Fatal("unreadable store should not be overwritten")
+	m.init(dir)
+	if err := m.change("", true, managementSANs{}, time.Now()); err == nil {
+		t.Fatal("overwrote unreadable root")
 	}
 }

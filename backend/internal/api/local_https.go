@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,151 +25,95 @@ import (
 	"github.com/np1-control-center/ncc/internal/config"
 )
 
-// Select by the actual TCP endpoints. Neither HTTP headers nor TLS names
-// identify a client. The destination also scopes the server IP SAN.
-type httpsRoute struct{ Source, Destination netip.Addr }
-
-func routeFor(remote, local string) (httpsRoute, bool) {
-	src, err1 := netip.ParseAddrPort(remote)
-	dst, err2 := netip.ParseAddrPort(local)
-	r := httpsRoute{src.Addr().Unmap(), dst.Addr().Unmap()}
-	return r, err1 == nil && err2 == nil && r.Source.IsGlobalUnicast() && r.Destination.IsGlobalUnicast()
-}
-func (r httpsRoute) id() string { return r.Source.String() + "/" + r.Destination.String() }
-
-type localCertificate struct {
-	Root, Leaf, Key []byte
-	pair            *tls.Certificate
+// One trust anchor per NP1. Only the public certificate is downloadable.
+// The server key and leaf are ephemeral; the root survives a restart.
+type deviceRoot struct {
+	DER, Key []byte
+	ca       *x509.Certificate
+	signer   *ecdsa.PrivateKey
 }
 
-func (p *localCertificate) prepare() error {
-	ca, err := x509.ParseCertificate(p.Root)
+func (r *deviceRoot) prepare() error {
+	ca, err := x509.ParseCertificate(r.DER)
 	if err != nil {
 		return err
 	}
-	leaf, err := x509.ParseCertificate(p.Leaf)
+	key, err := x509.ParseECPrivateKey(r.Key)
 	if err != nil {
 		return err
 	}
-	if err = leaf.CheckSignatureFrom(ca); err != nil {
-		return err
+	if !ca.IsCA || !ca.MaxPathLenZero || ca.CheckSignatureFrom(ca) != nil || !key.PublicKey.Equal(ca.PublicKey) {
+		return errors.New("invalid device root")
 	}
-	key, err := x509.ParseECPrivateKey(p.Key)
-	if err != nil {
-		return err
-	}
-	if !key.PublicKey.Equal(leaf.PublicKey) {
-		return errors.New("server key mismatch")
-	}
-	p.pair = &tls.Certificate{Certificate: [][]byte{p.Leaf}, PrivateKey: key, Leaf: leaf}
+	r.ca, r.signer = ca, key
 	return nil
 }
 
-// Each client gets its own self-signed root. Its signing key is used just
-// once and never serialized. Persist only the server key and public certs.
-func newLocalCertificate(dst netip.Addr, names []string, now time.Time) (*localCertificate, error) {
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func localSerial() (*big.Int, error) {
+	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return nil, err
 	}
-	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return nil, err
-	}
-	serial.Add(serial, big.NewInt(1))
-	ca := &x509.Certificate{
-		SerialNumber: serial, Subject: pkix.Name{CommonName: "NP1CC Local " + serial.Text(16)},
-		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * 24 * time.Hour),
-		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
-		KeyUsage: x509.KeyUsageCertSign,
-	}
-	leaf := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "NP1 Control Center"},
-		NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
-		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses: []net.IP{dst.AsSlice()}, DNSNames: names,
-	}
-	p := new(localCertificate)
-	if p.Root, err = x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey); err != nil {
-		return nil, err
-	}
-	if p.Leaf, err = x509.CreateCertificate(rand.Reader, leaf, ca, &serverKey.PublicKey, caKey); err != nil {
-		return nil, err
-	}
-	if p.Key, err = x509.MarshalECPrivateKey(serverKey); err != nil {
-		return nil, err
-	}
-	if err := p.prepare(); err != nil {
-		return nil, err
-	}
-	return p, nil
+	return n.Add(n, big.NewInt(1)), nil
 }
 
-func (p *localCertificate) fingerprint() string {
-	if p == nil {
+func newDeviceRoot(now time.Time) (*deviceRoot, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := localSerial()
+	if err != nil {
+		return nil, err
+	}
+	ca := &x509.Certificate{
+		SerialNumber: serial, Subject: pkix.Name{CommonName: "NP1CC Local " + serial.Text(16)},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(5, 0, 0),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	r := new(deviceRoot)
+	if r.DER, err = x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key); err != nil {
+		return nil, err
+	}
+	if r.Key, err = x509.MarshalECPrivateKey(key); err != nil {
+		return nil, err
+	}
+	if err = r.prepare(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *deviceRoot) fingerprint() string {
+	if r == nil {
 		return ""
 	}
-	sum := sha256.Sum256(p.Root)
+	sum := sha256.Sum256(r.DER)
 	return hex.EncodeToString(sum[:])
 }
 
-type localHTTPS struct {
-	mu      sync.RWMutex
-	path    string
-	entries map[string]*localCertificate
+type managementSANs struct {
+	ips   []netip.Addr
+	names []string
 }
 
-func (m *localHTTPS) init(dir string) {
-	m.path = filepath.Join(dir, "local-https.json")
-	m.entries = make(map[string]*localCertificate)
-	data, err := os.ReadFile(m.path)
-	if os.IsNotExist(err) {
-		return
-	}
-	var saved map[string]*localCertificate
-	if err != nil || json.Unmarshal(data, &saved) != nil {
-		m.entries = nil
-		return
-	}
-	for id, p := range saved {
-		if p == nil || p.prepare() != nil {
-			m.entries = nil
-			return
+// Only configured HTTPS listeners and verified local MagicDNS names can
+// supply identities. Never sign a name or address supplied by a client.
+func (s *Server) managementSANs(addresses map[string]bool) managementSANs {
+	var out managementSANs
+	_, port, _ := net.SplitHostPort(s.cfg.Listen)
+	for addr := range addresses {
+		host, p, err := net.SplitHostPort(addr)
+		if err != nil || p != port {
+			continue
 		}
-		m.entries[id] = p
+		ip, err := netip.ParseAddr(host)
+		if err == nil && ip.IsGlobalUnicast() {
+			out.ips = append(out.ips, ip.Unmap())
+		}
 	}
-}
-
-func (m *localHTTPS) lookup(r httpsRoute) *localCertificate {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.entries[r.id()]
-}
-
-func (s *Server) managementTLS(fallback *tls.Certificate) *tls.Config {
-	// Never resume a session selected on another address or before a rotation.
-	return &tls.Config{MinVersion: tls.VersionTLS12, SessionTicketsDisabled: true,
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			route, ok := routeFor(hello.Conn.RemoteAddr().String(), hello.Conn.LocalAddr().String())
-			if ok {
-				if p := s.https.lookup(route); p != nil {
-					leaf := p.pair.Leaf
-					now := time.Now()
-					if !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter) && leaf.VerifyHostname(route.Destination.String()) == nil {
-						return p.pair, nil
-					}
-				}
-			}
-			return fallback, nil
-		}}
-}
-
-func (s *Server) certificateNames() []string {
+	slices.SortFunc(out.ips, netip.Addr.Compare)
+	out.ips = slices.Compact(out.ips)
 	s.tailnet.mu.RLock()
 	defer s.tailnet.mu.RUnlock()
 	for name := range s.tailnet.names {
@@ -178,29 +123,154 @@ func (s *Server) certificateNames() []string {
 		parts := strings.Split(name, ".")
 		for _, part := range parts {
 			if !validLabel(part) {
-				return nil
+				return out
 			}
 		}
-		return []string{name, parts[0]}
+		out.names = []string{name, parts[0]}
 	}
+	return out
+}
+
+func (r *deviceRoot) issue(sans managementSANs, now time.Time) (*tls.Certificate, error) {
+	if r == nil || len(sans.ips) == 0 || now.Before(r.ca.NotBefore) || !now.Before(r.ca.NotAfter) {
+		return nil, nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := localSerial()
+	if err != nil {
+		return nil, err
+	}
+	leaf := &x509.Certificate{
+		SerialNumber: serial, Subject: pkix.Name{CommonName: "NP1 Control Center"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * 24 * time.Hour),
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, DNSNames: sans.names,
+	}
+	if leaf.NotAfter.After(r.ca.NotAfter) {
+		leaf.NotAfter = r.ca.NotAfter
+	}
+	for _, ip := range sans.ips {
+		leaf.IPAddresses = append(leaf.IPAddresses, ip.AsSlice())
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, r.ca, &key.PublicKey, r.signer)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: parsed}, nil
+}
+
+type localHTTPS struct {
+	mu          sync.RWMutex
+	path        string
+	unavailable bool
+	root        *deviceRoot
+	sans        managementSANs
+	pair        *tls.Certificate
+}
+
+func (m *localHTTPS) init(dir string) {
+	m.path = filepath.Join(dir, "device-https.json")
+	data, err := os.ReadFile(m.path)
+	if os.IsNotExist(err) {
+		return
+	}
+	var root *deviceRoot
+	if err != nil || json.Unmarshal(data, &root) != nil || (root != nil && root.prepare() != nil) {
+		m.unavailable = true
+		return
+	}
+	m.root = root
+}
+
+// Reconcile on the listener timer, outside TLS handshakes. Keep the same
+// leaf for all clients until the SAN set changes or renewal is due.
+func (m *localHTTPS) reconcile(sans managementSANs, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.root == nil {
+		return nil
+	}
+	if m.pair != nil && slices.Equal(m.sans.ips, sans.ips) && slices.Equal(m.sans.names, sans.names) {
+		leaf := m.pair.Leaf
+		if !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter) && (leaf.NotAfter.Equal(m.root.ca.NotAfter) || now.Add(30*24*time.Hour).Before(leaf.NotAfter)) {
+			return nil
+		}
+	}
+	pair, err := m.root.issue(sans, now)
+	if err != nil {
+		return err
+	}
+	m.pair, m.sans = pair, sans
 	return nil
 }
 
-const maxLocalCertificates = 64
+func (s *Server) managementTLS(fallback *tls.Certificate) *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS12, SessionTicketsDisabled: true,
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			// Leave the existing ADB loopback certificate and fingerprint intact.
+			dst, err := netip.ParseAddrPort(hello.Conn.LocalAddr().String())
+			if err != nil || dst.Addr().IsLoopback() {
+				return fallback, nil
+			}
+			s.https.mu.RLock()
+			pair := s.https.pair
+			s.https.mu.RUnlock()
+			now := time.Now()
+			if pair != nil && !now.Before(pair.Leaf.NotBefore) && now.Before(pair.Leaf.NotAfter) && pair.Leaf.VerifyHostname(dst.Addr().Unmap().String()) == nil {
+				return pair, nil
+			}
+			return fallback, nil
+		}}
+}
+
+type localHTTPSChange struct {
+	Expected *string `json:"expectedSHA256"`
+	Enabled  *bool   `json:"enabled"`
+}
+
+var errRootChanged = errors.New("device root changed")
+
+func (m *localHTTPS) change(expected string, enabled bool, sans managementSANs, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unavailable {
+		return errors.New("cannot load device root")
+	}
+	if expected != m.root.fingerprint() {
+		return errRootChanged
+	}
+	var root *deviceRoot
+	if enabled {
+		var err error
+		root, err = newDeviceRoot(now)
+		if err != nil {
+			return err
+		}
+	}
+	pair, err := root.issue(sans, now)
+	if err != nil {
+		return err
+	}
+	if err = config.Atomic(m.path, root); err != nil {
+		return err
+	}
+	m.root, m.pair, m.sans = root, pair, sans
+	return nil
+}
 
 func (s *Server) localHTTPSHandler(w http.ResponseWriter, r *http.Request) {
-	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
-	var route httpsRoute
-	var ok bool
-	if local != nil {
-		route, ok = routeFor(r.RemoteAddr, local.String())
-	}
-	if !ok {
-		fail(w, 409, "DIRECT_CONNECTION_REQUIRED", "NP1の管理IPから直接開いてください。ADB転送では従来の証明書を使います")
+	m := &s.https
+	if m.unavailable {
+		fail(w, 503, "CERTIFICATE_STORE", "証明書の保存データを確認してください")
 		return
 	}
-	m := &s.https
-	var p *localCertificate
 	if r.Method == http.MethodPut {
 		var body localHTTPSChange
 		session, ok := s.auth.Get(r)
@@ -215,86 +285,37 @@ func (s *Server) localHTTPSHandler(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "INVALID_INPUT", "操作と証明書を確認してください")
 			return
 		}
-		var failure *certificateError
-		p, failure = m.change(route, body, s.certificateNames())
-		if failure != nil {
-			fail(w, failure.status, failure.code, failure.reason)
+		err := m.change(*body.Expected, *body.Enabled, s.managementSANs(managementAddresses(s.cfg)), time.Now())
+		if errors.Is(err, errRootChanged) {
+			fail(w, 409, "CERTIFICATE_CHANGED", "ルート証明書が変わりました。再読み込みしてください")
 			return
 		}
-	} else {
-		m.mu.RLock()
-		available := m.entries != nil
-		p = m.entries[route.id()]
-		m.mu.RUnlock()
-		if !available {
-			fail(w, 503, "CERTIFICATE_STORE", "証明書の保存データを確認してください")
+		if err != nil {
+			fail(w, 500, "CERTIFICATE_SAVE", "証明書を作成・保存できません")
 			return
 		}
 	}
+	m.mu.RLock()
+	root, pair, sans := m.root, m.pair, m.sans
+	m.mu.RUnlock()
 	if strings.HasSuffix(r.URL.Path, "/root.cer") {
-		if p == nil || r.URL.Query().Get("sha256") != p.fingerprint() {
-			fail(w, 404, "CERTIFICATE_CHANGED", "接続元と証明書を再確認してください")
+		if root == nil || r.URL.Query().Get("sha256") != root.fingerprint() {
+			fail(w, 404, "CERTIFICATE_CHANGED", "証明書を再確認してください")
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-x509-ca-cert")
 		w.Header().Set("Content-Disposition", `inline; filename="np1cc-root.cer"`)
-		_, _ = w.Write(p.Root)
+		_, _ = w.Write(root.DER)
 		return
 	}
-	status := map[string]any{"source": route.Source.String(), "destination": route.Destination.String(), "sha256": p.fingerprint()}
-	if p != nil {
-		status["expires"] = p.pair.Leaf.NotAfter
-		status["names"] = p.pair.Leaf.DNSNames
+	status := map[string]any{"sha256": root.fingerprint()}
+	if root != nil {
+		status["expires"] = root.ca.NotAfter
+	}
+	if pair != nil {
+		status["serverExpires"] = pair.Leaf.NotAfter
+		status["ips"] = sans.ips
+		status["names"] = sans.names
 	}
 	jsonOut(w, 200, status)
-}
-
-type localHTTPSChange struct {
-	Source      string  `json:"source"`
-	Destination string  `json:"destination"`
-	Expected    *string `json:"expectedSHA256"`
-	Enabled     *bool   `json:"enabled"`
-}
-
-type certificateError struct {
-	status       int
-	code, reason string
-}
-
-// Serialize changes and publish the new snapshot only after durable storage.
-// Neither the request body nor response I/O holds the TLS selection lock.
-func (m *localHTTPS) change(route httpsRoute, body localHTTPSChange, names []string) (*localCertificate, *certificateError) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.entries == nil {
-		return nil, &certificateError{503, "CERTIFICATE_STORE", "証明書の保存データを確認してください"}
-	}
-	p := m.entries[route.id()]
-	if body.Source != route.Source.String() || body.Destination != route.Destination.String() || *body.Expected != p.fingerprint() {
-		return nil, &certificateError{409, "CERTIFICATE_CHANGED", "接続元または証明書が変わりました。再読み込みしてください"}
-	}
-	next := make(map[string]*localCertificate)
-	now := time.Now()
-	for id, v := range m.entries {
-		if id != route.id() && now.Before(v.pair.Leaf.NotAfter) {
-			next[id] = v
-		}
-	}
-	p = nil
-	if *body.Enabled {
-		if len(next) >= maxLocalCertificates {
-			return nil, &certificateError{409, "CERTIFICATE_LIMIT", "証明書の登録上限です"}
-		}
-		var err error
-		p, err = newLocalCertificate(route.Destination, names, now)
-		if err != nil {
-			return nil, &certificateError{500, "CERTIFICATE_CREATE", "証明書を作成できません"}
-		}
-		next[route.id()] = p
-	}
-	if config.Atomic(m.path, next) != nil {
-		return nil, &certificateError{500, "CERTIFICATE_SAVE", "証明書を保存できません"}
-	}
-	m.entries = next
-	return p, nil
 }

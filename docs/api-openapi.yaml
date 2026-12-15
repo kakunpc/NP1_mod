@@ -11,13 +11,12 @@ servers:
 paths:
   /settings/https:
     get:
-      summary: 現在の接続元と本体IPに対応する証明書を確認
+      summary: NP1本体のルート証明書と管理用サーバー証明書の状態を確認
       responses:
-        '200': {description: 'source、destination、sha256（未登録は空文字）。登録済みの場合はexpiresとnamesも返す。'}
-        '409': {description: ADB転送など直接の管理接続ではない}
+        '200': {description: 'sha256（未設定は空文字）、ルート期限expires、サーバー証明書の期限serverExpiresと対象のips・names。未発行の項目は省略。'}
         '503': {description: 証明書の保存データを読み出せない}
     put:
-      summary: 現在の接続に限って自己署名ルートとサーバー証明書を作成・再作成または停止
+      summary: 本体共通の自己署名ルートを作成・再作成または停止。全端末に適用
       requestBody:
         required: true
         content:
@@ -25,22 +24,20 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [source, destination, expectedSHA256, enabled]
+              required: [expectedSHA256, enabled]
               properties:
-                source: {type: string, description: GETで確認した接続元IP}
-                destination: {type: string, description: GETで確認した本体IP}
                 expectedSHA256: {type: string, description: GETで取得した現在のルート指紋。初回は空文字}
                 enabled: {type: boolean, description: trueで新規作成または再作成、falseで停止}
       responses:
         '200': {description: 変更後の状態。新しいTLS接続から反映}
         '400': {description: 入力不正}
         '403': {description: 管理者セッションまたはCSRF確認が必要}
-        '409': {description: 接続の変更、指紋の不一致または登録上限}
+        '409': {description: 既存ルートの指紋不一致}
         '500': {description: 作成・保存失敗}
         '503': {description: 証明書の保存データを読み出せない}
   /settings/https/root.cer:
     get:
-      summary: 現在の接続用のルート公開証明書だけを取得
+      summary: 本体共通のルート公開証明書だけを取得
       parameters:
         - {name: sha256, in: query, required: true, schema: {type: string}}
       responses:
@@ -50,7 +47,6 @@ paths:
             application/x-x509-ca-cert:
               schema: {type: string, format: binary}
         '404': {description: 未登録または指紋不一致}
-        '409': {description: 直接の管理接続ではない}
         '503': {description: 証明書の保存データを読み出せない}
   /nas-backup:
     get:

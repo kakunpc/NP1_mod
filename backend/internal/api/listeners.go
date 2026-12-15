@@ -90,6 +90,9 @@ func (s *Server) ServeManagement(ctx context.Context) error {
 		mu.Lock()
 		defer mu.Unlock()
 		desired := managementAddresses(c)
+		if err := s.https.reconcile(s.managementSANs(desired), time.Now()); err != nil {
+			log.Print("management HTTPS certificate refresh failed")
+		}
 		for addr, s := range active {
 			if !desired[addr] {
 				_ = s.Close()

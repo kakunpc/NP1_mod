@@ -81,7 +81,9 @@ func (s *Server) collectTailnetHosts(ctx context.Context) {
 		if json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&m) != nil {
 			return
 		}
-		s.tailnet.set(tailnetDNSName(m["tailscale"]))
+		if resp.StatusCode == http.StatusOK && m["tailscale"].Status == "available" {
+			s.tailnet.set(tailnetDNSName(m["tailscale"]))
+		}
 	}
 	refresh()
 	ticker := time.NewTicker(time.Minute)
