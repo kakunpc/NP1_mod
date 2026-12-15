@@ -60,6 +60,9 @@ func (s *Store) ImportMobile(m MobileObservation, settings Settings) (Record, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := "mob-" + m.Event
+	if s.deleted(id) {
+		return Record{ID: id}, nil
+	}
 	known := map[string]Record{}
 	if e = readDay(filepath.Join(s.recordsDir(), Day(m.At)+".jsonl"), known); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return Record{}, e

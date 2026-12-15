@@ -45,6 +45,85 @@ async function open(page:Page,extra?:Handler,key=false){
 test.describe('plate recognition isolated review (synthetic only)',()=>{
  test.skip(!reviewURL,'Set NCC_UI_REVIEW_URL to an isolated Vite server.')
 
+ test('multiple checks show independent routes and all checked locations before merging',async({page})=>{
+  const rows=records.map(({record,...rest})=>({...rest,record:{...record,lastSeen:new Date(Date.parse(record.firstSeen)+3000).toISOString()}}))
+  const errors=await open(page,async route=>{
+   const url=new URL(route.request().url())
+   if(url.pathname.endsWith('/plate/records')){
+    await route.fulfill({json:{records:rows,truncated:false,reason:''}});return true
+   }
+   if(!url.pathname.endsWith('/recordings/track'))return false
+   const start=Date.parse(url.searchParams.get('from')!)+5000
+   const points=[0,3000].map(offset=>({at:new Date(start+offset).toISOString(),segment:0,lat:35,lon:139+offset/1000000}))
+   await route.fulfill({json:{data:{points}}});return true
+  })
+  const picks=page.locator('.plate-pick input'),map=page.locator('.plate-map')
+  await picks.nth(0).check()
+  await picks.nth(1).check()
+  await expect(map).toHaveAttribute('data-features-plate-trail','2')
+  await expect(map).toHaveAttribute('data-features-plates','2')
+  await expect(map).toHaveAttribute('data-features-plate-links','0')
+  const state=(await vectorState(page,'.plate-map'))!
+  expect(state.sources.plates.features.map((f:any)=>f.properties.id)).toEqual(['pfix-0001','pfix-0002'])
+  expect(state.sources['plate-trail'].features.map((f:any)=>f.properties.from)).toEqual(rows.slice(0,2).map(r=>r.record.firstSeen))
+  await picks.nth(0).uncheck()
+  await expect(map).toHaveAttribute('data-features-plate-trail','1')
+  await expect(map).toHaveAttribute('data-features-plates','1')
+  await page.getByRole('button',{name:'選択解除'}).click()
+  await expect(map).toHaveAttribute('data-features-plate-trail','0')
+  await expect(map).toHaveAttribute('data-features-plates','3')
+  expect(errors).toEqual([])
+ })
+
+ test('checked rows merge across the interval and the delete button removes the whole result',async({page},testInfo)=>{
+  let rows=records.slice()
+  const calls:{id:string;day:string;mergedCount:number}[][]=[]
+  const first=records[1]!.record.firstSeen,last=records[0]!.record.lastSeen
+  const merged={...records[1]!,record:{...records[1]!.record,mergedCount:2,lastSeen:last}}
+  const errors=await open(page,async route=>{
+   const url=new URL(route.request().url())
+   if(url.pathname.endsWith('/plate/records')){
+    await route.fulfill({json:{records:rows,truncated:false,reason:''}});return true
+   }
+   if(url.pathname.endsWith('/recordings/track')){
+    const points=[first,last].flatMap((at,segment)=>[0,1000].map(offset=>({at:new Date(Date.parse(at)+offset-1000*segment).toISOString(),segment,lat:35,lon:139+offset/1000000})))
+    await route.fulfill({json:{data:{points}}});return true
+   }
+   if(!/\/plate\/records\/(merge|delete)$/.test(url.pathname))return false
+   calls.push(route.request().postDataJSON().records)
+   const merge=url.pathname.endsWith('/merge')
+   rows=merge?[merged,...records.slice(2)]:records.slice(2)
+   await route.fulfill({json:merge?{record:merged.record}:{}});return true
+  })
+  const card=page.locator('.plate-item').first()
+  await card.locator('.plate-item-main').click()
+  await expect(card).toHaveClass(/selected/)
+  for(const width of [1440,375]){
+   await page.setViewportSize({width,height:900})
+   await card.scrollIntoViewIfNeeded()
+   expect(await card.evaluate(el=>{
+    const style=getComputedStyle(el),list=el.closest('.plate-list')!
+    return parseFloat(style.outlineWidth)>0 && parseFloat(style.outlineOffset)+parseFloat(style.outlineWidth)<=0 &&
+     el.getBoundingClientRect().left>=list.getBoundingClientRect().left && list.scrollWidth<=list.clientWidth
+   })).toBe(true)
+   if(process.env.NCC_PLATE_SCREENSHOTS)await page.locator('.plate-list').first().screenshot({path:testInfo.outputPath('selected-'+width+'.png')})
+  }
+  const picks=page.locator('.plate-pick input')
+  await picks.nth(0).check()
+  const merge=page.getByRole('button',{name:'選択した記録を統合'})
+  await expect(merge).toBeDisabled()
+  await picks.nth(1).check()
+  await merge.click()
+  await expect(page.locator('.plate-item')).toHaveCount(3)
+  await expect(card).toHaveClass(/selected/)
+  await expect(page.getByText('破線は測位の空白を結ぶ補助線')).toBeVisible()
+  expect(calls[0]!.map(r=>r.id)).toEqual(['pfix-0001','pfix-0002'])
+  await card.locator('.plate-delete').click()
+  await expect(page.locator('.plate-item')).toHaveCount(2)
+  expect(calls[1]).toEqual([{id:merged.record.id,day:new Date(Date.parse(first)+9*3600000).toISOString().slice(0,10),mergedCount:2}])
+  expect(errors).toEqual([])
+ })
+
  test('date dividers use Japan time, newest first, and follow the current filter',async({page})=>{
   const dates=['2026-11-14T15:01:00Z','2026-11-14T14:59:00Z','2026-11-14T15:00:00Z','2026-11-13T14:59:00Z']
   const dated=records.map((item,i)=>({...item,record:{...item.record,firstSeen:dates[i]!,lastSeen:dates[i]!}}))
@@ -205,8 +284,15 @@ test.describe('plate recognition isolated review (synthetic only)',()=>{
    return false
   })
   await page.getByRole('tab',{name:'共有',exact:true}).click()
-  await expect(page.locator('.plate-share .panel')).toHaveCount(5)
-  await expect(page.locator('.plate-share .panel-head h2')).toHaveText(['NumberShare API','APIの全検知履歴','送信状況','期間を指定してアップロード','登録車両を検索'])
+  await expect(page.locator('.plate-share .panel')).toHaveCount(6)
+  await expect(page.locator('.plate-share .panel-head h2')).toHaveText(['NumberShare API','APIの全検知履歴','登録車両を検索','送信状況','期間を指定してアップロード','期間を指定してエクスポート'])
+  const panel=page.locator('.share-export')
+  await panel.getByLabel('開始日').fill('2026-01-03')
+  await panel.getByLabel('終了日').fill('2026-01-02')
+  await expect(panel.getByRole('button')).toBeDisabled()
+  await panel.getByLabel('開始日').fill('2026-01-01')
+  await expect(panel.getByRole('link')).toHaveAttribute('href','/api/v1/plate/records/export?from=2026-01-01&to=2026-01-02')
+  await expect(panel.getByRole('link')).toHaveAttribute('download','')
   const configToggle=page.getByRole('button',{name:'API設定を開く'})
   await expect(configToggle).toHaveAttribute('aria-expanded','false')
   await expect(page.locator('.share-config-body')).toBeHidden()
@@ -216,7 +302,7 @@ test.describe('plate recognition isolated review (synthetic only)',()=>{
    panelTop:getComputedStyle(panel).paddingTop,
    headingTop:getComputedStyle(panel.querySelector('.panel-head')!).paddingTop,
    bodyTop:getComputedStyle(panel.querySelector('.share-panel-body')!).paddingTop,
-  })))).toEqual(Array(5).fill({panelTop:'0px',headingTop:'16px',bodyTop:'18px'}))
+  })))).toEqual(Array(6).fill({panelTop:'0px',headingTop:'16px',bodyTop:'18px'}))
   await expect(page.getByText('リアルタイム送信中')).toBeVisible()
   await expect(page.getByText('API 422: bad plate')).toBeVisible()
   await expect(page.locator('.share-item.mine')).toContainText('自分')
@@ -252,11 +338,12 @@ test.describe('plate recognition isolated review (synthetic only)',()=>{
   await expect(page.getByText('接続しました（匿名ID: fixture_user）')).toBeVisible()
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
   await page.setViewportSize({width:1440,height:900})
+  await expect(page.locator('.plate-share .panel-head').first()).toHaveCSS('padding-top','18px')
   expect(await page.locator('.plate-share .panel').evaluateAll(panels=>panels.map(panel=>({
    panelTop:getComputedStyle(panel).paddingTop,
    headingTop:getComputedStyle(panel.querySelector('.panel-head')!).paddingTop,
    bodyTop:getComputedStyle(panel.querySelector('.share-panel-body')!).paddingTop,
-  })))).toEqual(Array(5).fill({panelTop:'0px',headingTop:'18px',bodyTop:'18px'}))
+  })))).toEqual(Array(6).fill({panelTop:'0px',headingTop:'18px',bodyTop:'18px'}))
   expect(errors).toEqual([])
  })
 

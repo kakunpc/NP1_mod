@@ -3,7 +3,7 @@ import {computed,nextTick,onMounted,onUnmounted,ref,watch} from 'vue'
 import {VectorMap,collection,feature,routeFeatures,routeLayers,type LatLon} from '../services/vector-map'
 import {recordedTrailBetween} from '../services/trail'
 import type {TrackPoint} from '../services/playbackTrack'
-import {AlertTriangle,Camera,Image as ImageIcon,MapPin,Play,Plus,RefreshCw,ScanLine,Trash2,Upload,Volume2,X} from '@lucide/vue'
+import {AlertTriangle,Camera,Merge,Image as ImageIcon,MapPin,Play,Plus,RefreshCw,ScanLine,Trash2,Upload,Volume2,X} from '@lucide/vue'
 import {api,apiUpload,bytes} from '../services/api'
 import {plateDisplay,plateSerial,plateMissing,plateLocationLabel,plateLocationNote,sensorLabel,speechLabel,collectorLabel,newRuleId,jstDay,speechPreview,jobLabel,toClipWav,defaultPlateLED,type PlateRecord,type PlateRecordsResponse,type PlateRule,type PlateSettings,type PlateSpeech,type PlateStatus} from '../services/plate'
 import PlateClipDialog from './PlateClipDialog.vue'
@@ -17,6 +17,34 @@ const records=ref<PlateRecordsResponse['records']>([]),truncated=ref(false),list
 const loading=ref(false),saving=ref(false),error=ref(''),notice=ref('')
 const from=ref(jstDay(-6)),to=ref(jstDay(0)),matchedOnly=ref(false),query=ref(''),online=ref(true)
 const selectedId=ref(''),imageFor=ref<PlateRecord>(),clipFor=ref<PlateRecord>()
+const checked=ref<string[]>([]),editing=ref(false)
+const pendingSelection=computed(()=>{
+ const ids=new Set(checked.value)
+ return records.value.filter(item=>ids.has(item.record.id))
+})
+async function editRecords(remove?:PlateRecord){
+ if(editing.value||loading.value)return
+ const selected=remove?[remove]:pendingSelection.value.map(item=>item.record)
+ if(!remove&&(selected.length<2||selected.length>200))return
+ const targets=selected.map(r=>({id:r.id,day:recordDay.format(new Date(r.firstSeen)),mergedCount:r.mergedCount??0}))
+ editing.value=true
+ listError.value=''
+ sequence++
+ try{
+  const result=await api<{record?:PlateRecord;warning?:string}>('/plate/records/'+(remove?'delete':'merge'),'POST',{records:targets})
+  const ids=new Set(targets.map(t=>t.id))
+  checked.value=checked.value.filter(id=>!ids.has(id))
+  if(ids.has(selectedId.value))selectedId.value=''
+  records.value=records.value.filter(item=>!ids.has(item.record.id))
+  if(imageFor.value&&ids.has(imageFor.value.id))imageFor.value=undefined
+  if(clipFor.value&&ids.has(clipFor.value.id))clipFor.value=undefined
+  notice.value=remove?'検出記録を削除しました':selected.length+'件を統合しました'
+  await loadRecords()
+  if(result.record&&records.value.some(item=>item.record.id===result.record!.id))await select(result.record.id,false)
+  if(result.warning)listError.value=result.warning
+ }catch(e){listError.value=message(e)}
+ finally{editing.value=false;fetchingRecords=false}
+}
 const selectedRecord=computed(()=>records.value.find(x=>x.record.id===selectedId.value)?.record)
 const trail=ref<TrackPoint[]>([]),trailPoint=ref<TrackPoint>(),trailMessage=ref('')
 let trailRequest:AbortController|undefined
@@ -26,7 +54,9 @@ const mapEl=ref<HTMLElement>(),listEl=ref<HTMLElement>()
 let map:VectorMap|undefined,fitted=false,sequence=0,fetchingRecords=false,statusTimer:ReturnType<typeof setInterval>|undefined,recordTimer:ReturnType<typeof setInterval>|undefined
 
 const placed=computed(()=>records.value.filter(r=>r.record.location))
-const mappedCount=computed(()=>placed.value.length+(selectedRecord.value&&!selectedRecord.value.location&&(trail.value.length||trailPoint.value)?1:0))
+const checkedFixes=ref(new Map<string,TrackPoint>())
+const comparing=computed(()=>pendingSelection.value.length>0)
+const mappedCount=computed(()=>comparing.value?pendingSelection.value.filter(({record:r})=>r.location||checkedFixes.value.has(r.id)).length:placed.value.length+(selectedRecord.value&&!selectedRecord.value.location&&(trail.value.length||trailPoint.value)?1:0))
 const recordDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'})
 const recordDayLabel=new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',year:'numeric',month:'long',day:'numeric',weekday:'short'})
 const plateImageURL=(id:string)=>`/api/v1/plate/records/${encodeURIComponent(id)}/image`
@@ -80,7 +110,7 @@ async function loadSettings(){const s=normalizeSettings(await api<PlateSettings>
 // Errors of the record list stay in the list panel and clear on the next good load.
 const rangeDays=()=>Math.round((Date.parse(to.value)-Date.parse(from.value))/86400000)
 async function loadRecords(background=false){
- if(background&&fetchingRecords)return
+ if(background&&(fetchingRecords||editing.value))return
  const id=++sequence
  if(!from.value||!to.value||rangeDays()<0||rangeDays()>366){
   listError.value='期間は366日以内で、開始日を終了日以前にしてください'
@@ -95,10 +125,12 @@ async function loadRecords(background=false){
   if(query.value.trim())q.set('q',query.value.trim())
   const r=await api<PlateRecordsResponse>('/plate/records?'+q)
   if(id!==sequence)return
+  const visibleIDs=new Set(r.records.map(item=>item.record.id))
+  checked.value=checked.value.filter(id=>visibleIDs.has(id))
   records.value=r.records;truncated.value=r.truncated;listReason.value=r.reason;listError.value=''
   if(!r.records.some(x=>x.record.id===selectedId.value))selectedId.value=''
   if(!background){
-   if(selectedRecord.value&&!trail.value.length&&!trailRequest)void loadTrail()
+   if((comparing.value||selectedRecord.value)&&!trail.value.length&&!trailRequest)void loadTrail()
    fitted=false
   }
   render()
@@ -110,7 +142,12 @@ function popupNode(r:PlateRecord){const node=document.createElement('div');node.
 function render(){
  if(!map)return
  const record=selectedRecord.value,hasTrail=trail.value.length>0
- const pins=records.value.flatMap(({record})=>{
+ const pins=(comparing.value?pendingSelection.value:records.value).flatMap(({record})=>{
+  if(comparing.value){
+   const loc=record.location??checkedFixes.value.get(record.id)
+   const locations=record.mergedLocations?.length?record.mergedLocations:loc?[loc]:[]
+   return locations.map(loc=>({record,loc,selected:true,estimated:'estimated' in loc&&!!loc.estimated}))
+  }
   const selected=record.id===selectedId.value
   const fix=selected?trailPoint.value:undefined
   const loc=fix??record.location
@@ -120,8 +157,18 @@ function render(){
  const points=pins.map(({record,loc,selected,estimated})=>feature({type:'Point',coordinates:[loc.lon,loc.lat]},{id:record.id,hit:record.matches.length>0,selected,estimated}))
  const layer=(hit:boolean)=>({id:hit?'plate-hit':'plate-points',type:'circle' as const,source:'plates',filter:['==',['get','hit'],hit] as any,paint:{'circle-radius':['case',['get','selected'],hit?13:9,hit?9:5] as any,'circle-color':hit?'#e8590c':'#397fd7','circle-opacity':['case',['get','estimated'],.35,.85] as any,'circle-stroke-color':hit?'#8f2d14':'#f8fafc','circle-stroke-width':['case',['get','selected'],3,1.5] as any}})
  map.setOverlay('plates',collection(points),[layer(false),layer(true)])
+ const links=collection()
+ if(comparing.value){
+  links.features.push(...checkedLinks.features)
+ }else if(record?.mergedCount){
+  for(let i=1;i<trail.value.length;i++){
+   const a=trail.value[i-1]!,b=trail.value[i]!
+   if(a.segment!==b.segment)links.features.push(feature({type:'LineString',coordinates:[[a.lon,a.lat],[b.lon,b.lat]]},{}))
+  }
+ }
+ map.setOverlay('plate-links',links,[{id:'plate-link-line',type:'line',source:'plate-links',paint:{'line-color':'#008b80','line-width':3,'line-dasharray':[2,2]}}])
  const ends=collection()
- if(record&&hasTrail){
+ if(record&&hasTrail&&!comparing.value){
   for(const [point,at,start] of [[trail.value[0]!,record.firstSeen,true],[trail.value.at(-1)!,record.lastSeen,false]] as const){
    if(Date.parse(point.at)===Date.parse(at))ends.features.push(feature({type:'Point',coordinates:[point.lon,point.lat]},{start}))
   }
@@ -130,31 +177,104 @@ function render(){
   {id:'plate-trail-endpoints',type:'circle',source:'plate-trail-ends',paint:{'circle-radius':6,'circle-color':['case',['get','start'],'#fff','#008b80'],'circle-stroke-color':'#00635c','circle-stroke-width':1}}])
  // Install the line above the circular markers, so a short route stays visible.
  map.setOverlay('plate-trail',routeFeatures(trail.value),routeLayers('plate-trail','#008b80',5))
- const bounds:LatLon[]=hasTrail?trail.value.map(p=>[p.lat,p.lon]):pins.map(({loc})=>[loc.lat,loc.lon])
+ const bounds:LatLon[]=trail.value.map(p=>[p.lat,p.lon])
+ if(!hasTrail||comparing.value)for(const {loc} of pins)bounds.push([loc.lat,loc.lon])
  if(bounds.length&&!fitted){map.fit(bounds,hasTrail?20:16);fitted=true}
  renderTiles()
 }
+const trailKey=(r:PlateRecord)=>[r.id,r.firstSeen,r.lastSeen,r.mergedCount].join('/')
+const checkedCache=new Map<string,Awaited<ReturnType<typeof recordedTrailBetween>>>()
+const checkedLinks=collection()
+async function compareTrails(){
+ map?.closePopup()
+ const rows=pendingSelection.value.map(item=>item.record)
+ const keys=new Set(rows.map(trailKey))
+ for(const key of checkedCache.keys())if(!keys.has(key))checkedCache.delete(key)
+ const request=new AbortController()
+ trailRequest=request
+ const pending=rows.filter(r=>r.source!=='android'&&Date.parse(r.lastSeen)>Date.parse(r.firstSeen)&&!checkedCache.has(trailKey(r)))
+ const update=()=>{
+  const lines:TrackPoint[]=[],fixes=new Map<string,TrackPoint>()
+  checkedLinks.features=[]
+  let segment=0
+  for(const r of rows){
+   const result=checkedCache.get(trailKey(r))
+   const fix=result?.point??result?.points[0]
+   if(fix)fixes.set(r.id,fix)
+   let prev:TrackPoint|undefined
+   const points=result?.points.length?result.points:(r.mergedLocations??[]).map((p,i)=>({...p,segment:i}))
+   for(const point of points){
+    if(!prev||prev.segment!==point.segment){
+     segment++
+     if(prev&&r.mergedCount)checkedLinks.features.push(feature({type:'LineString',coordinates:[[prev.lon,prev.lat],[point.lon,point.lat]]},{}))
+    }
+    lines.push({...point,segment})
+    prev=point
+   }
+  }
+  checkedFixes.value=fixes
+  trail.value=lines
+  fitted=false
+  render()
+ }
+ update()
+ if(pending.length)trailMessage.value='チェックした記録の走行軌跡を読み込み中…'
+ let failed=0
+ // Bound simultaneous SD-card reads. Cache finished intervals while adding rows.
+ async function worker(){
+  while(pending.length&&!request.signal.aborted){
+   const r=pending.shift()!
+   try{
+    const data=await recordedTrailBetween(Date.parse(r.firstSeen),Date.parse(r.lastSeen),request.signal)
+    if(!request.signal.aborted)checkedCache.set(trailKey(r),data)
+   }catch{failed++}
+  }
+ }
+ await Promise.all(Array.from({length:Math.min(3,pending.length)},worker))
+ if(request.signal.aborted)return
+ trailRequest=undefined
+ update()
+ const missing=rows.length-mappedCount.value
+ trailMessage.value=[failed?failed+'件の走行軌跡を取得できません':'',missing?missing+'件は位置記録がありません':''].filter(Boolean).join('。')
+}
 async function loadTrail(){
  trailRequest?.abort();trailRequest=undefined;trail.value=[];trailPoint.value=undefined;trailMessage.value=''
+ checkedFixes.value.clear()
+ if(comparing.value&&tab.value==='records')return compareTrails()
+ checkedCache.clear()
+ fitted=false
  const record=selectedRecord.value
  if(!record||tab.value!=='records'){map?.closePopup();render();return}
  render()
  const first=Date.parse(record.firstSeen),last=Date.parse(record.lastSeen)
- if(record.source==='android'||record.sightings<=1||!(last>first))return
+ const fixes=(record.mergedLocations??[]).map((p,i)=>({...p,segment:-1-i})).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at))
+ const fallback=()=>{
+  if(fixes.length<2)return false
+  trail.value=fixes;trailMessage.value='破線は記録された位置を結ぶ補助線です'
+  render();map?.fit(fixes.map(p=>[p.lat,p.lon]),20)
+  return true
+ }
+ if(record.source==='android'||record.sightings<=1||!(last>first)){fallback();return}
  const request=new AbortController();trailRequest=request;trailMessage.value='検出区間の走行軌跡を読み込み中…'
  try{
   const {points,point}=await recordedTrailBetween(first,last,request.signal)
   if(request.signal.aborted)return
+  if(!points.length&&fallback())return
+  if(points.length&&fixes.length){
+   const a=Date.parse(points[0]!.at),b=Date.parse(points.at(-1)!.at)
+   for(const fix of fixes)if(Date.parse(fix.at)<a||Date.parse(fix.at)>b)points.push(fix)
+   points.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at))
+  }
   trail.value=points;trailPoint.value=points.length?undefined:point
   trailMessage.value=points.length?'':point||record.location?'検出地点を表示しています':'検出区間の位置記録がありません'
   render()
   if(points.length&&map){map.closePopup();map.fit(points.map(p=>[p.lat,p.lon]),20)}
   else if(point&&map){const position:LatLon=[point.lat,point.lon];map.centre(position);map.popup(position,popupNode({...record,location:point}))}
- }catch{if(!request.signal.aborted)trailMessage.value='検出区間の走行軌跡を取得できません'}
+ }catch{if(!request.signal.aborted&&!fallback())trailMessage.value='検出区間の走行軌跡を取得できません'}
  finally{if(trailRequest===request)trailRequest=undefined}
 }
-async function select(id:string,fromList:boolean){if(id===selectedId.value&&!trail.value.length&&!trailRequest)void loadTrail();selectedId.value=id;render();const record=selectedRecord.value,loc=trailPoint.value??record?.location;if(!trail.value.length&&record&&loc&&map){const point:LatLon=[loc.lat,loc.lon];if(fromList)map.centre(point);map.popup(point,popupNode({...record,location:loc}))}else map?.closePopup();if(!fromList){await nextTick();listEl.value?.querySelector<HTMLElement>(`[data-record="${id}"]`)?.scrollIntoView({block:'nearest',behavior:'smooth'})}}
-function renderTiles(){if(map){const hasLocation=!!(placed.value.length||trail.value.length||trailPoint.value);map.background(online.value&&hasLocation);if(!online.value||!hasLocation)tileFailed.value=false}}
+async function select(id:string,fromList:boolean){if(!comparing.value&&id===selectedId.value&&!trail.value.length&&!trailRequest)void loadTrail();selectedId.value=id;render();const record=selectedRecord.value,loc=trailPoint.value??record?.location;if(!comparing.value&&!trail.value.length&&record&&loc&&map){const point:LatLon=[loc.lat,loc.lon];if(fromList)map.centre(point);map.popup(point,popupNode({...record,location:loc}))}else map?.closePopup();if(!fromList){await nextTick();listEl.value?.querySelector<HTMLElement>(`[data-record="${id}"]`)?.scrollIntoView({block:'nearest',behavior:'smooth'})}}
+function renderTiles(){if(map){const hasLocation=!!(mappedCount.value||trail.value.length||trailPoint.value);map.background(online.value&&hasLocation);if(!online.value||!hasLocation)tileFailed.value=false}}
 function initMap(){if(map||!mapEl.value)return;try{map=new VectorMap({view:'plates',container:mapEl.value,failed:()=>tileFailed.value=true});map.map.on('click',event=>{const hit=map?.features(event,['plate-hit','plate-points'])[0];if(hit)void select(String(hit.properties.id),false)});render()}catch{tileFailed.value=true}}
 function destroyMap(){map?.destroy();map=undefined}
 
@@ -164,11 +284,15 @@ function resetDraft(){draft.value=clone(settings.value)}
 async function save(){if(!draft.value||!settings.value)return;saving.value=true;error.value='';try{const next=await api<PlateSettings>('/plate/settings','PUT',{expectedRevision:settings.value.revision,settings:draft.value});settings.value=next;draft.value=clone(next);notice.value='設定を保存しました';await Promise.all([loadStatus(),loadSpeech()])}catch(e){error.value=message(e)}finally{saving.value=false}}
 async function reloadSettings(){error.value='';try{await loadSettings()}catch(e){error.value=message(e)}}
 
-watch([from,to,matchedOnly],()=>void loadRecords())
+watch([from,to,matchedOnly],()=>{checked.value=[];void loadRecords()})
 let searchTimer:ReturnType<typeof setTimeout>|undefined
-watch(query,()=>{if(searchTimer)clearTimeout(searchTimer);searchTimer=setTimeout(loadRecords,350)})
+watch(query,()=>{checked.value=[];if(searchTimer)clearTimeout(searchTimer);searchTimer=setTimeout(loadRecords,350)})
 watch(online,renderTiles)
-watch(()=>{const r=selectedRecord.value;return r&&tab.value==='records'?`${r.id}/${r.firstSeen}/${r.lastSeen}`:''},loadTrail,{flush:'sync'})
+watch(()=>{
+ if(tab.value!=='records')return ''
+ if(comparing.value)return 'checked:'+pendingSelection.value.map(({record})=>trailKey(record)).join(',')
+ return selectedRecord.value?trailKey(selectedRecord.value):''
+},loadTrail,{flush:'sync'})
 watch(tab,async value=>{if(value==='records'){await nextTick();initMap()}else destroyMap()})
 watch(notice,v=>{if(v)setTimeout(()=>notice.value='',4000)})
 onMounted(async()=>{await Promise.all([loadStatus(),reloadSettings(),loadRecords(),loadSpeech()]);initMap();statusTimer=setInterval(()=>{void loadStatus();void loadSpeech()},10000)
@@ -207,14 +331,21 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
    </div>
    <p v-if="listError" class="plate-list-error" role="alert">{{listError}}</p>
    <p class="plate-count" role="status">{{loading?'読み込み中…':`${records.length.toLocaleString()} 件（条件に合致 ${matchedCount.toLocaleString()} 件 · 地図に表示 ${mappedCount.toLocaleString()} 件）`}}<span v-if="truncated"> · 新しい順に上限まで表示しています</span><span v-if="listReason"> · {{listReason}}</span></p>
+   <div v-if="checked.length" class="plate-selection" role="group" aria-label="検出記録の統合">
+    <span>{{checked.length}}件を選択中</span>
+    <button class="text-button" :disabled="editing" @click="checked=[]">選択解除</button>
+    <button class="primary compact" :disabled="editing||loading||checked.length<2||checked.length>200" @click="editRecords()"><Merge :size="15"/>選択した記録を統合</button>
+    <small v-if="checked.length>200">一度に統合できるのは200件までです。</small>
+   </div>
    <div class="plate-split">
-    <div class="plate-map-wrap"><div class="plate-map-frame"><div ref="mapEl" class="plate-map" role="region" aria-label="記録した場所の地図"></div><div v-if="!loading&&!placed.length&&!trail.length&&!trailPoint" class="plate-map-placeholder"><MapPin :size="24"/><strong>地図に表示できる記録はありません</strong><span>{{records.length?'位置情報付きの記録を選ぶか、一覧から走行軌跡を確認できます。':'位置のある記録を取得すると、ここに表示します。'}}</span></div></div><div class="plate-legend"><span><i class="dot"></i>記録</span><span><i class="dot hit"></i>条件に合致</span><span v-if="trail.length" title="白丸が開始、緑の丸が終了"><i class="trail"></i>選択した記録の検出区間</span></div><p v-if="trailMessage" class="plate-map-empty" role="status">{{trailMessage}}</p><p v-if="tileFailed" class="plate-map-empty" role="note">背景地図を読み込めませんでした。記録の位置は引き続き表示します。</p></div>
+    <div class="plate-map-wrap"><div class="plate-map-frame"><div ref="mapEl" class="plate-map" role="region" aria-label="記録した場所の地図"></div><div v-if="!loading&&!mappedCount&&!trail.length&&!trailPoint" class="plate-map-placeholder"><MapPin :size="24"/><strong>地図に表示できる記録はありません</strong><span>{{records.length?'位置情報付きの記録を選ぶか、一覧から走行軌跡を確認できます。':'位置のある記録を取得すると、ここに表示します。'}}</span></div></div><div class="plate-legend"><span><i class="dot"></i>記録</span><span><i class="dot hit"></i>条件に合致</span><span v-if="trail.length" title="白丸が開始、緑の丸が終了"><i class="trail"></i>{{comparing?'チェックした記録の検出区間':'選択した記録の検出区間'}}</span><span v-if="comparing?trail.length&&checkedLinks.features.length:selectedRecord?.mergedCount&&trail.some((p,i)=>i>0&&p.segment!==trail[i-1]?.segment)">破線は測位の空白を結ぶ補助線</span></div><p v-if="trailMessage" class="plate-map-empty" role="status">{{trailMessage}}</p><p v-if="tileFailed" class="plate-map-empty" role="note">背景地図を読み込めませんでした。記録の位置は引き続き表示します。</p></div>
     <div ref="listEl" class="plate-list">
      <p v-if="!loading&&!records.length" class="plate-empty">この期間の記録はありません。</p>
      <template v-for="group in recordGroups" :key="group.day">
      <h3 class="plate-day-heading"><time :datetime="group.day">{{group.label}}</time><span>{{group.items.length.toLocaleString()}} 件</span></h3>
-     <article v-for="{record,imageAvailable,numberShare,thumbnail} in group.items" :key="record.id" :data-record="record.id" :class="['plate-item',{hit:record.matches.length,'shared-danger':numberShare?.status==='exact'&&numberShare.category==='危険',selected:record.id===selectedId}]">
+     <article v-for="{record,imageAvailable,numberShare,thumbnail} in group.items" :key="record.id" :data-record="record.id" :class="['plate-item',{hit:record.matches.length,'shared-danger':numberShare?.status==='exact'&&numberShare.category==='危険',selected:record.id===selectedId,checked:checked.includes(record.id)}]">
       <!-- The plate is drawn like a Japanese number plate; details and actions sit to its right. -->
+      <label class="plate-pick"><input v-model="checked" type="checkbox" :value="record.id" :disabled="editing" :aria-label="plateDisplay(record)+' を統合対象に選択'"></label>
       <div class="plate-item-visual">
       <button class="plate-item-main" :aria-pressed="record.id===selectedId" :aria-label="plateDisplay(record)" @click="select(record.id,true)">
        <span class="plate-badge" :class="{hit:record.matches.length}" :title="plateMissing(record)?'グレーの部分は読み取れなかった項目です':undefined" aria-hidden="true">
@@ -228,7 +359,7 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
        </button>
       </div>
       <div class="plate-item-info">
-       <span class="plate-meta" @click="select(record.id,true)"><span><time :datetime="record.firstSeen">{{time(record.firstSeen)}}</time><template v-if="time(record.firstSeen)!==time(record.lastSeen)">〜<time :datetime="record.lastSeen">{{endTime(record)}}</time></template></span><span v-if="record.source==='android'">スマホ撮影</span><span>{{record.sightings}}回検出</span><span>精度 {{Math.round(record.reading.confidence*100)}}%</span><span :class="{'plate-nofix':!record.location,'plate-estimated':record.location?.estimated}" :title="plateLocationNote(record)">{{plateLocationLabel(record)}}</span></span>
+       <span class="plate-meta" @click="select(record.id,true)"><span><time :datetime="record.firstSeen">{{time(record.firstSeen)}}</time><template v-if="time(record.firstSeen)!==time(record.lastSeen)">〜<time :datetime="record.lastSeen">{{endTime(record)}}</time></template></span><span v-if="record.source==='android'">スマホ撮影</span><span v-if="record.mergedCount" class="plate-merged">統合済み</span><span>{{record.sightings}}回検出</span><span>精度 {{Math.round(record.reading.confidence*100)}}%</span><span :class="{'plate-nofix':!record.location,'plate-estimated':record.location?.estimated}" :title="plateLocationNote(record)">{{plateLocationLabel(record)}}</span></span>
       <div class="plate-item-extra">
        <span v-for="m in record.matches" :key="m.ruleId" class="plate-rule-tag">{{m.ruleName}}</span>
        <template v-if="numberShare?.status==='exact'">
@@ -242,6 +373,7 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
        <span v-if="record.speech" class="plate-speech" :class="record.speech"><Volume2 :size="13"/>{{speechLabel(record.speech)}}</span>
       </div>
       </div>
+      <button type="button" class="icon-button plate-delete" title="この検出記録と保存画像を削除" :aria-label="plateDisplay(record)+' を削除'" :disabled="editing||loading" @click="editRecords(record)"><X :size="17"/></button>
      </article>
      </template>
     </div>

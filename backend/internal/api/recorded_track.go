@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/np1-control-center/ncc/internal/model"
@@ -63,7 +64,6 @@ func (s *Server) collectTracks(ctx context.Context) {
 
 func (s *Server) recordedTrack(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	now := time.Now().UTC()
 	var from, to time.Time
 	date := q.Get("date")
 	var err error
@@ -85,20 +85,34 @@ func (s *Server) recordedTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "INVALID_TRACK_RANGE", "地図の日付・時刻範囲を確認してください")
 		return
 	}
+	track, code, reason := s.readRecordedTrack(r.Context(), from, to, date, q, true)
+	if code != "" {
+		status := 503
+		if code == "INVALID_TRACK_RANGE" {
+			status = 400
+		}
+		fail(w, status, code, reason)
+		return
+	}
+	jsonOut(w, 200, model.Value(track.Source, track))
+}
+
+func (s *Server) readRecordedTrack(ctx context.Context, from, to time.Time, date string, q url.Values, persist bool) (trips.TrackReport, string, string) {
+	now := time.Now().UTC()
+	var err error
 	var samples []trips.Sample
 	partial := false
 	retained := 0
 	for day := from.In(trips.Japan); day.Format("2006-01-02") <= to.In(trips.Japan).Format("2006-01-02"); day = day.AddDate(0, 0, 1) {
 		report, e := s.tracks.Read(day.Format("2006-01-02"))
 		if e != nil {
-			fail(w, 503, "TRACK_STORAGE_UNAVAILABLE", "保存したGPS記録を読み取れません")
-			return
+			return trips.TrackReport{}, "TRACK_STORAGE_UNAVAILABLE", "保存したGPS記録を読み取れません"
 		}
 		samples = append(samples, trips.TrackSamples(report)...)
 		retained += len(report.Points)
 		partial = partial || report.SourceTruncated
 	}
-	request, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://broker/recordings/track?"+q.Encode(), nil)
+	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://broker/recordings/track?"+q.Encode(), nil)
 	response, e := s.client.Do(request)
 	liveOK := false
 	if e == nil {
@@ -110,12 +124,13 @@ func (s *Server) recordedTrack(w http.ResponseWriter, r *http.Request) {
 			// A route displayed today must still be available after the recorder
 			// overwrites these clips or the process restarts. Save every measured
 			// point before serving it; the periodic scan alone leaves a gap.
-			if _, e := s.tracks.Ingest(value.Data, now); e != nil {
-				s.loggerMu.Lock()
-				s.logger.TrackRetentionError = "track-retention-unavailable"
-				s.loggerMu.Unlock()
-				fail(w, 503, "TRACK_RETENTION_UNAVAILABLE", "GPS経路の保存に失敗しました")
-				return
+			if persist {
+				if _, e := s.tracks.Ingest(value.Data, now); e != nil {
+					s.loggerMu.Lock()
+					s.logger.TrackRetentionError = "track-retention-unavailable"
+					s.loggerMu.Unlock()
+					return trips.TrackReport{}, "TRACK_RETENTION_UNAVAILABLE", "GPS経路の保存に失敗しました"
+				}
 			}
 			samples = append(samples, trips.TrackSamples(value.Data)...)
 			partial = partial || value.Data.SourceTruncated
@@ -143,15 +158,13 @@ func (s *Server) recordedTrack(w http.ResponseWriter, r *http.Request) {
 		track, err = trips.WindowTrack(snapshot, from, to, now)
 	}
 	if err != nil {
-		fail(w, 400, "INVALID_TRACK_RANGE", "地図の時刻範囲を確認してください")
-		return
+		return trips.TrackReport{}, "INVALID_TRACK_RANGE", "地図の時刻範囲を確認してください"
 	}
 	if !liveOK && len(track.Points) == 0 {
-		fail(w, 503, "TRACK_SOURCE_UNAVAILABLE", "GPS記録を取得できません")
-		return
+		return trips.TrackReport{}, "TRACK_SOURCE_UNAVAILABLE", "GPS記録を取得できません"
 	}
 	if retained > 0 {
 		track.Source = "ncc-retained-measured-positions"
 	}
-	jsonOut(w, 200, model.Value(track.Source, track))
+	return track, "", ""
 }

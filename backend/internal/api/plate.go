@@ -82,13 +82,14 @@ type plateSpeaker interface {
 }
 
 type plateService struct {
-	dir     string
-	store   *plate.Store
-	sensor  *http.Client
-	speaker plateSpeaker
-	voice   *platespeech.Manager
-	share   *numbershare.Service
-	clock   func() time.Time
+	sharingMu sync.Mutex
+	dir       string
+	store     *plate.Store
+	sensor    *http.Client
+	speaker   plateSpeaker
+	voice     *platespeech.Manager
+	share     *numbershare.Service
+	clock     func() time.Time
 
 	mu        sync.Mutex
 	settings  plate.Settings
@@ -263,6 +264,7 @@ func (p *plateService) poll(ctx context.Context) int {
 		if d.Seq <= cursor {
 			continue
 		}
+		p.sharingMu.Lock()
 		outcome, e := p.store.Ingest(d, settings, frameImage)
 		if p.trialCounts != nil {
 			p.trialCounts["received"]++
@@ -298,10 +300,13 @@ func (p *plateService) poll(ctx context.Context) int {
 			if d.Track != nil {
 				sourceID = d.Track.ID
 			}
-			if shareErr := p.share.EnqueueTrack(outcome.Record, sourceID); shareErr != nil {
-				code = "storage-unavailable"
+			if !p.store.ManuallyEdited(outcome.Record.ID) && !p.store.ManuallyEdited(sourceID) {
+				if shareErr := p.share.EnqueueTrack(outcome.Record, sourceID); shareErr != nil {
+					code = "storage-unavailable"
+				}
 			}
 		}
+		p.sharingMu.Unlock()
 		if outcome.Skipped == "" {
 			count++
 		}
@@ -471,6 +476,9 @@ func (p *plateService) collect(ctx context.Context) {
 
 func (s *Server) registerPlate() {
 	s.registerMobilePlate()
+	s.mux.HandleFunc("POST /api/v1/plate/records/delete", s.editPlates(false))
+	s.mux.HandleFunc("POST /api/v1/plate/records/merge", s.editPlates(true))
+	s.mux.HandleFunc("GET /api/v1/plate/records/export", s.exportPlates)
 	p := s.plates
 	s.mux.HandleFunc("GET /api/v1/plate/status", func(w http.ResponseWriter, r *http.Request) {
 		settings := p.currentSettings()
@@ -568,7 +576,7 @@ func (s *Server) registerPlate() {
 		for _, record := range records {
 			_, imageErr := p.store.ImagePath(record.ImageID)
 			item := map[string]any{"record": record, "imageAvailable": record.ImageID != "" && imageErr == nil}
-			if result, ok := shared[record.ID]; ok {
+			if result, ok := shared[record.ID]; ok && record.MergedCount == 0 {
 				item["numberShare"] = result
 			}
 			out = append(out, item)

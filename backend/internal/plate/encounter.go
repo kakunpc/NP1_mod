@@ -144,6 +144,9 @@ func followsFastFragment(a, b Record) bool {
 }
 
 func (s *Store) follows(a, b Record) bool {
+	if _, edited := s.edits[a.ID]; edited {
+		return false
+	}
 	return followsFastFragment(a, b) || followsRecordedTrack(a, b) || s.followsInVehicleRow(a, b)
 }
 
@@ -321,6 +324,9 @@ func summarizeEncounter(group []Record, wanted string) (rows []Record, selected 
 			}
 		} else {
 			combineTrack(&current, source)
+		}
+		if wanted == "" {
+			current.sources = append(current.sources, source)
 		}
 		hasWanted = hasWanted || source.ID == wanted
 	}

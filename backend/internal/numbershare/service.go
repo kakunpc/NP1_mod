@@ -1007,3 +1007,48 @@ func (s *Service) Check(ctx context.Context) (map[string]any, error) {
 	}
 	return out, nil
 }
+
+// ReconcileLocalEdit only touches unattempted queue entries. A sent or
+// in-flight event cannot be recalled by editing a local detection.
+func (s *Service) ReconcileLocalEdit(ids []string, merged *plate.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	selected := map[string]bool{}
+	for _, id := range ids {
+		selected[id] = true
+	}
+	next := make([]QueueItem, 0, len(s.queue))
+	changed, manual, alreadyAttempted := false, false, false
+	var pending *QueueItem
+	for _, item := range s.queue {
+		if !selected[item.RecordID] {
+			next = append(next, item)
+			continue
+		}
+		if item.EventID == s.inflight || item.Attempts != 0 || item.State != "pending" {
+			next = append(next, item)
+			alreadyAttempted = true
+			continue
+		}
+		changed = true
+		manual = manual || item.Manual
+		pending = &item
+	}
+	if !changed {
+		return nil
+	}
+	if merged != nil && !alreadyAttempted {
+		pending.RecordID = merged.ID
+		pending.EventID = eventID(merged.ID)
+		pending.Manual = manual
+		if updated, ok := payloadFor(*merged, pending.EventID); ok {
+			pending.Payload = updated
+			next = append(next, *pending)
+		}
+	}
+	if err := config.Atomic(s.queuePath(), next); err != nil {
+		return err
+	}
+	s.queue = next
+	return nil
+}
