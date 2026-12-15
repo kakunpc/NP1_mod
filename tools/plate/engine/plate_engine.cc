@@ -80,7 +80,7 @@ struct Head {
 };
 
 struct Config {
-  float score = 0.4f, iou = 0.5f, margin = 0.06f, field_threshold = 0.6f;
+  float score = 0.4f, iou = 0.5f, margin = 0.06f, field_threshold = 0.6f, kana_solo = 2.f;
   float region_threshold = 0.6f, kana_threshold = 0.6f;
   int max_plates = 4, min_width = 24;
   std::array<int, 4> roi{0, 0, 1920, 1080};
@@ -659,7 +659,8 @@ class CtcLexicon {
     for (const auto& entry : unique) emission_ids_[entry.second] = indices[entry.first];
   }
 
-  LexMatch score(const float* probabilities, int steps, int count) const {
+  // words, when given, receives each name's log posterior in names() order.
+  LexMatch score(const float* probabilities, int steps, int count, std::vector<double>* words = nullptr) const {
     if (steps < 1 || count < 1 || names_.empty()) return {};
     const double negative = -std::numeric_limits<double>::infinity();
     std::vector<double> emissions(emission_ids_.size() * steps, negative), blanks(steps);
@@ -701,9 +702,15 @@ class CtcLexicon {
         selected = names_[word];
       }
     }
+    if (words) {
+      words->clear();
+      for (int node : terminals_) words->push_back(log_add(previous_blank[node], previous_label[node]) - total);
+    }
     if (selected.empty()) return {};
     return {selected, std::exp(best / std::max<size_t>(1, utf8_tokens(selected).size())), std::exp(best - total), 1};
   }
+
+  const std::vector<std::string>& names() const { return names_; }
 
  private:
   std::vector<std::string> names_, characters_;
@@ -986,6 +993,12 @@ void verify_sha256(const std::string& path, const std::string& expected) {
   if (normalized != digest) throw std::runtime_error("SHA-256 mismatch: " + path);
 }
 
+// Region readings of one full pass, kept for evidence summed across a track.
+struct RegionEvidence {
+  std::vector<std::vector<double>> rects;  // region lexicon log posteriors per scored crop
+  std::vector<double> top_costs;           // top-row alignment cost per region name
+};
+
 class TextOCR {
  public:
   TextOCR(const std::string& model_path, const std::string& fast_path, const std::string& dictionary_path, const std::string& model_dir, const json& config,
@@ -1101,6 +1114,36 @@ class TextOCR {
 #endif
   }
 
+  // Per-region log score of one frame: the whole-plate head, the mean lexicon posterior of the
+  // scored crops and the top-row alignment, each floored at 1e-4. Returns the leading names as
+  // their excess over the fifth, so summing frames and comparing names needs no normalisation.
+  json region_evidence(const RegionEvidence& e, const std::vector<float>& base,
+                       const std::vector<std::string>& base_labels) const {
+    constexpr double floor = -9.210340371976184;  // log(1e-4)
+    const auto& names = region_lexicon_.names();
+    std::vector<std::pair<double, std::string>> score;
+    for (size_t r = 0; r < names.size(); ++r) {
+      const auto at = std::find(base_labels.begin(), base_labels.end(), names[r]) - base_labels.begin();
+      double v = static_cast<size_t>(at) < base.size() ? std::log(std::clamp<double>(base[at], 1e-4, 1)) : floor;
+      if (!e.rects.empty()) {
+        double lex = 0;
+        for (const auto& words : e.rects) lex += r < words.size() && std::isfinite(words[r]) ? std::max(words[r], floor) : floor;
+        v += lex / e.rects.size();
+      }
+      if (!e.top_costs.empty()) {
+        const auto top = std::find_if(region_names_.begin(), region_names_.end(), [&](const auto& n) { return n.first == names[r]; });
+        v -= top != region_names_.end() ? e.top_costs[top - region_names_.begin()] : 1e3;
+      }
+      score.emplace_back(v, names[r]);
+    }
+    constexpr size_t kept = 4;
+    json out = json::object();
+    if (score.size() <= kept) return out;
+    std::partial_sort(score.begin(), score.begin() + kept + 1, score.end(), std::greater<>());
+    for (size_t i = 0; i < kept; ++i) out[score[i].second] = std::round((score[i].first - score[kept].first) * 1e3) / 1e3;
+    return out;
+  }
+
   void mark_gpu_cache_ready() const {
 #ifdef NP1_PLATE_MNN_GPU
     if (gpu_batch_) gpu_batch_->mark_cache_ready();
@@ -1111,7 +1154,8 @@ class TextOCR {
   json refine(const uint8_t* frame, int W, int H, const Box& box,
               const Choice& base_class, const Choice& base_kana, Choice base_serial,
               ReadKana read_kana, ReadClass read_class, FrameProfile* profile, bool number_only,
-              std::array<float, 3>& field_scores, std::array<bool, 3>& field_proofs) {
+              std::array<float, 3>& field_scores, std::array<bool, 3>& field_proofs,
+              RegionEvidence* region_evidence = nullptr) {
     profile_ = profile;
     struct ProfileReset {
       FrameProfile*& target;
@@ -1121,8 +1165,9 @@ class TextOCR {
     const auto recognize = [&] {
       field_scores.fill(0);
       field_proofs.fill(false);
+      if (region_evidence) *region_evidence = {};
       return refine_once(frame, W, H, box, base_class, base_kana, base_serial, read_kana, read_class,
-                         number_only, field_scores, field_proofs);
+                         number_only, field_scores, field_proofs, region_evidence);
     };
     for (;;) {
       try {
@@ -1444,7 +1489,8 @@ class TextOCR {
 
   LexMatch lex_gpu_batch(const uint8_t* frame, int W, int H, const Box& box,
                          const std::vector<std::array<double, 4>>& rects, const CtcLexicon& lexicon,
-                         const std::string& known, double threshold) {
+                         const std::string& known, double threshold,
+                         std::vector<std::vector<double>>* scored = nullptr) {
     auto probs = run_gpu_rects(frame, W, H, box, rects);
     const int steps = gpu_batch_->steps();
     const size_t stride = static_cast<size_t>(steps) * main_.dictionary.size();
@@ -1453,7 +1499,10 @@ class TextOCR {
     std::set<std::string> strong;
     std::map<std::string, int> support;
     for (size_t i = 0; i < rects.size(); ++i) {
-      LexMatch match = lexicon.score(probs.data() + i * stride, steps, static_cast<int>(main_.dictionary.size()));
+      std::vector<double> words;
+      LexMatch match = lexicon.score(probs.data() + i * stride, steps, static_cast<int>(main_.dictionary.size()),
+                                     scored ? &words : nullptr);
+      if (scored) scored->push_back(std::move(words));
       if (match.posterior < .9) continue;
       if (match.likelihood >= .6) ++support[match.text];
       if (!known.empty() && match.text == known && match.likelihood >= std::max(.6, threshold)) return match;
@@ -1484,7 +1533,8 @@ class TextOCR {
   json refine_once(const uint8_t* frame, int W, int H, const Box& box,
                    const Choice& base_class, const Choice& base_kana, const Choice& base_serial,
                    ReadKana read_kana, ReadClass read_class, bool number_only,
-                   std::array<float, 3>& field_scores, std::array<bool, 3>& field_proofs) {
+                   std::array<float, 3>& field_scores, std::array<bool, 3>& field_proofs,
+                   RegionEvidence* region_evidence) {
     static const std::vector<std::array<double, 4>> region_rects{{{.194, 0, .519, .325}}, {{.15, 0, .53, .37}}, {{.12, 0, .56, .42}}};
 
     std::string classification = base_class.confidence >= .6f ? base_class.text : "";
@@ -1536,7 +1586,8 @@ class TextOCR {
     if (gpu_batch_) {
       // Run Adreno GPU (region batch-3) and Kryo CPU (number + kana) in parallel.
       auto region_future = std::async(std::launch::async, [&] {
-        return lex_gpu_batch(frame, W, H, box, region_rects, region_lexicon_, "", region_threshold_);
+        return lex_gpu_batch(frame, W, H, box, region_rects, region_lexicon_, "", region_threshold_,
+                             region_evidence ? &region_evidence->rects : nullptr);
       });
       if (!number_done) {
         resolve_number();
@@ -1549,7 +1600,8 @@ class TextOCR {
     } else
 #endif
     {
-      region_match = lex(main_, frame, W, H, box, region_rects, region_lexicon_, "", region_threshold_);
+      region_match = lex(main_, frame, W, H, box, region_rects, region_lexicon_, "", region_threshold_,
+                         region_evidence ? &region_evidence->rects : nullptr);
       kana_match = lex(main_, frame, W, H, box, kana_rects_, kana_lexicon_, kana, kana_threshold_);
       if (!number_done) {
         resolve_number();
@@ -1578,8 +1630,6 @@ class TextOCR {
       field_scores[2] = std::max({field_scores[2], trained_kana.confidence,
                                   static_cast<float>(kana_match.text == kana ? kana_match.likelihood : 0.)});
       field_proofs[2] = true;
-    } else if (kana.empty() && trained_kana.confidence >= .98f && trained_kana.text == base_kana.text) {
-      kana = trained_kana.text;
     }
     const bool class_aux_base = !trained_class.text.empty() && trained_class.text == base_class.text &&
       trained_class.confidence >= .92f && base_class.confidence >= .80f;
@@ -1596,6 +1646,7 @@ class TextOCR {
        kana == base_kana.text && base_kana.confidence >= .90f && kana_match.likelihood >= .80);
     if (!top_rects_.empty()) {
       auto top = top_read(main_, frame, W, H, box, classification.size() < 3, base_class.text);
+      if (region_evidence) region_evidence->top_costs = std::move(top.region_costs);
       if (!top.region.empty()) {
         region = region.empty() || region == top.region ? top.region : "";
         if (!region.empty()) {
@@ -1660,13 +1711,16 @@ class TextOCR {
 
   LexMatch lex(Recognizer& rec, const uint8_t* frame, int W, int H, const Box& box,
                const std::vector<std::array<double, 4>>& rects, const CtcLexicon& lexicon,
-               const std::string& known, double threshold) {
+               const std::string& known, double threshold,
+               std::vector<std::vector<double>>* scored = nullptr) {
     LexMatch best;
     std::set<std::string> strong;
     std::map<std::string, int> support;
     for (const auto& rect : rects) {
       const auto result = infer(rec, frame, W, H, box, rect);
-      LexMatch match = lexicon.score(result.values, result.steps, static_cast<int>(result.classes));
+      std::vector<double> words;
+      LexMatch match = lexicon.score(result.values, result.steps, static_cast<int>(result.classes), scored ? &words : nullptr);
+      if (scored) scored->push_back(std::move(words));
       if (match.posterior < .9) continue;
       if (match.likelihood >= .6) ++support[match.text];
       if (!known.empty() && match.text == known && match.likelihood >= std::max(.6, threshold)) return match;
@@ -1684,6 +1738,7 @@ class TextOCR {
     bool class_override = false;
     float class_score = 0, region_score = 0;
     int region_views = 0, class_views = 0;
+    std::vector<double> region_costs;  // per region_names_, summed over views with a name; empty if none
   };
 
   // Region and class digits from whole top-row views. Each view is greedily decoded into tokens with the
@@ -1740,6 +1795,7 @@ class TextOCR {
       }
     }
     TopRead out;
+    if (with_region > 0) out.region_costs = total;
     if (with_region > 0 && 2 * with_region >= views && !region_names_.empty()) {
       size_t best = std::min_element(total.begin(), total.end()) - total.begin();
       double normalizer = 0;
@@ -3058,12 +3114,27 @@ class Engine {
     if (text_ocr_ && refine) {
       const auto text_start = ProfileClock::now();
       const double auxiliary_before_refine = profile ? profile->auxiliary_ocr : 0;
+      std::optional<Choice> trained_kana;
+      RegionEvidence region_evidence;
+      const bool full = evidence && !number_only;
       auto reading = text_ocr_->refine(f, W, H, b, base_class, base_kana, base_serial,
-                                       [&] { return auxiliary(aux_kana_.get()); },
+                                       [&] { return *(trained_kana = auxiliary(aux_kana_.get())); },
                                        [&] { return auxiliary(aux_class_.get()); }, profile, number_only,
-                                       field_scores, field_proofs);
+                                       field_scores, field_proofs, full ? &region_evidence : nullptr);
       if (profile) profile->text += elapsed_ms(text_start) - (profile->auxiliary_ocr - auxiliary_before_refine);
-      return verified(std::move(reading));
+      // The trained kana reader alone may fill or replace an unproven kana.
+      if (trained_kana && !trained_kana->text.empty() && trained_kana->confidence >= cfg_.kana_solo && !field_proofs[2]) {
+        reading["kana"] = trained_kana->text;
+        field_scores[2] = trained_kana->confidence;
+      }
+      auto result = verified(std::move(reading));
+      if (evidence && trained_kana)
+        (*evidence)["auxKana"] = {{"kana", trained_kana->text}, {"confidence", trained_kana->confidence}};
+      if (full) {
+        auto summary = text_ocr_->region_evidence(region_evidence, region_probability, region_labels);
+        if (!summary.empty()) (*evidence)["regionEvidence"] = std::move(summary);
+      }
+      return result;
     }
     if (!refine) {
       auxiliary(aux_kana_.get());
@@ -3172,6 +3243,7 @@ Config load_config(const std::string& path) {
   if (!(c.ocr_min_detection_score >= 0.f && c.ocr_min_detection_score <= 1.f))
     throw std::runtime_error("minDetectionScore must be between 0 and 1");
   c.field_readers = o.value("fieldReaders", json::object());
+  if (c.field_readers.contains("kana")) c.kana_solo = c.field_readers["kana"].value("soloThreshold", c.kana_solo);
   c.numeric_verifier = o.value("numericVerifier", json::object());
   c.legacy_ocr = o.value("legacyOcr", json::object());
   c.fused_numeric_graph = o.value("fusedNumericGraph", std::string{});

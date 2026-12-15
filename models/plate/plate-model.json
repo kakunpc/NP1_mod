@@ -356,16 +356,17 @@
     "fieldReaders": {
       "kana": {
         "file": "ocr-kana.tflite",
-        "sha256": "6d8a4fc8450451e2f9fa45865a6e61d2d2186df90db2564dfd52a1e4e692565f",
+        "sha256": "a95f7b2ee320fb44d506ee766066bf6d403e77dda730b433fbad6f4063fbd8b3",
         "rect": [
-          -0.02,
-          0.35,
-          0.25,
-          1.03
+          0.0,
+          0.45,
+          0.23,
+          0.9
         ],
         "headSizes": [
           43
-        ]
+        ],
+        "soloThreshold": 0.8
       },
       "classification": {
         "file": "ocr-classification.tflite",
@@ -425,8 +426,8 @@
     "rereadNarrowCoolCrops": true,
     "rereadCrowdedWarmCrops": true,
     "textOcr": {
-      "file": "ppocrv6s_r4_rec.onnx",
-      "sha256": "88479856b8ceb71f60c5e24470337c38773798736281c8af26c83428b9a5d4c0",
+      "file": "ppocrv6s_r5_rec.onnx",
+      "sha256": "934941c9ca15e7b5257ac017756863c0dac33bf0ad7e9ddc18c1248d2002e137",
       "dictionary": "ppocrv5_r2-dictionary.json",
       "dictionarySha256": "44a29474b35f02772248f5395a8402d542f206bf30918e96070a663a58edc970",
       "regionThreshold": 0.6,
@@ -452,9 +453,9 @@
             0.37
           ]
         ],
-        "posterior": 0.9,
+        "posterior": 0.99,
         "gap": 4,
-        "maxCostPerCharacter": 4,
+        "maxCostPerCharacter": 2.0,
         "classMinimum": 0.8,
         "classShare": 0.8,
         "fillClass": true,
@@ -499,13 +500,13 @@
         "models": [
           {
             "width": 128,
-            "file": "ppocrv6s_r4_w128.tflite",
-            "sha256": "a72134b0b2fd7fe70a6195c258c2f452243fffa2d8044ac4476f33866bec5630"
+            "file": "ppocrv6s_r5_w128.tflite",
+            "sha256": "b86e7d0e00c7701181c9c5ff04b7bc2aed9d3994a91dd485d1350740c8ae5cc6"
           },
           {
             "width": 256,
-            "file": "ppocrv6s_r4_w256.tflite",
-            "sha256": "2b3ba5378e1e38517d9bfeaa48607fb430cea9e5f559d5156a951ad2c5835184"
+            "file": "ppocrv6s_r5_w256.tflite",
+            "sha256": "2d0f96720c612554816bceffb23eca5f552a7f033d3333f96982b05b32b0f7d0"
           }
         ],
         "precisionLossAllowed": true

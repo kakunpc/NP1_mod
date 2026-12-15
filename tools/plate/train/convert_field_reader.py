@@ -11,6 +11,8 @@ import json
 import os
 import runpy
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,8 @@ def main() -> None:
     parser.add_argument("--heads", type=int, default=3)
     parser.add_argument("--classes", type=int, default=21)
     parser.add_argument("--stem", default="classification-reader")
+    parser.add_argument("--simplify", action="store_true",
+                        help="Fix the input shape and apply the PP-OCR GPU rewrites before conversion")
     args = parser.parse_args()
 
     os.environ.setdefault("TF_NUM_INTEROP_THREADS", "2")
@@ -32,10 +36,20 @@ def main() -> None:
     tool = runpy.run_path(str(Path(__file__).with_name("convert_tflite.py")))
     onnx = args.candidate / f"{args.stem}.onnx"
     calibration = args.candidate / "calibration.npy"
-    converted = tool["onnx2tf"](
-        onnx, calibration, args.candidate / "converted", 1, "float32"
-    )
     batch = np.load(calibration, mmap_mode="r")[: args.samples]
+    source = onnx
+    if args.simplify:
+        source = args.candidate / "simplified" / onnx.name
+        source.parent.mkdir(exist_ok=True)
+        _, h, w, c = batch.shape
+        subprocess.run(["onnxsim", str(onnx), str(source), "--overwrite-input-shape", f"image:1,{c},{h},{w}"],
+                       check=True, stdout=subprocess.DEVNULL)
+        gpu = Path(__file__).resolve().parents[1] / "gpu"
+        for fix in ("fix_hsig.py", "fix_attn.py"):
+            subprocess.run([sys.executable, str(gpu / fix), str(source), str(source)], check=True)
+    converted = tool["onnx2tf"](
+        source, calibration, args.candidate / "converted", batch.shape[-1], "float32"
+    )
     expected = tool["run_onnx"](onnx, batch)
     actual = tool["run_tflite"](converted, batch)
     expected_heads = expected.reshape(-1, args.heads, args.classes).argmax(-1)

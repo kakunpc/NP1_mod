@@ -159,6 +159,7 @@ final class PlateEngine implements AutoCloseable {
     private final List<String> regionNames = new ArrayList<>();
     private final JSONArray heads;
     private final RectF kanaReaderRect, classificationReaderRect;
+    private final float kanaSolo;
     long detectMs, ocrMs;
 
     PlateEngine(AssetManager assets) throws Exception {
@@ -201,6 +202,7 @@ final class PlateEngine implements AutoCloseable {
         kanaReader = new Model(assets, kanaSpec.getString("file"));
         classificationReader = new Model(assets, classificationSpec.getString("file"));
         kanaReaderRect = rect(kanaSpec.getJSONArray("rect"));
+        kanaSolo = (float) kanaSpec.optDouble("soloThreshold", .985);
         classificationReaderRect = rect(classificationSpec.getJSONArray("rect"));
     }
 
@@ -458,7 +460,7 @@ final class PlateEngine implements AutoCloseable {
             hit.kanaAuxConfidence = trainedKana.confidence;
             if (!trainedClass.text.isEmpty() && trainedClass.confidence >= .45f)
                 hit.classificationAux = trainedClass.text;
-            if (!trainedKana.text.isEmpty() && trainedKana.confidence >= .985f)
+            if (!trainedKana.text.isEmpty() && trainedKana.confidence >= kanaSolo)
                 hit.kanaAux = trainedKana.text;
             if (!trainedKana.text.isEmpty()
                     && trainedKana.confidence >= .92f
@@ -634,7 +636,7 @@ final class PlateEngine implements AutoCloseable {
         JSONArray labels = heads.getJSONObject(4).getJSONArray("labels");
         float[] values = auxProbabilities(kanaReader, frame, box, kanaReaderRect, labels.length());
         AuxChoice first = chooseKana(labels, values);
-        if (first.confidence >= .985f) return first;
+        if (first.confidence >= kanaSolo) return first;
         float[] alternate =
                 auxProbabilities(
                         kanaReader,

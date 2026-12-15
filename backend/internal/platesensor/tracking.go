@@ -108,6 +108,7 @@ type plateTrack struct {
 	sentReads             int
 	reads                 int
 	votes                 map[string]serialEvidence
+	regionEvidence        map[string]float64
 	ocr                   []observation
 	fields                map[string][3]fieldObservation
 	fieldPolicy           fieldPolicy
@@ -183,6 +184,7 @@ func (t *plateTrack) observe(at, finished time.Time, p EnginePlate, frame string
 		}
 		t.recentFrames = append(t.recentFrames, trackFrame{at, finished, p, frame, minConf})
 	}
+	addRegionEvidence(&t.regionEvidence, p.RegionEvidence)
 	// A detection clipped by the camera can still extend a known interval,
 	// but missing image content is unsuitable for choosing its serial.
 	if p.Box[0] < 0 || p.Box[1] < 0 || p.Box[0]+p.Box[2] > FrameWidth || p.Box[1]+p.Box[3] > FrameHeight {
@@ -847,6 +849,9 @@ func (t *plateTrack) detection(final bool) (plate.Detection, bool) {
 	}
 	if reading.Region == "" && vote.glareRegion != nil && len(vote.corroboratedFields[0].values) == 0 {
 		reading.Region = vote.glareRegion.consensus(fields[0])
+	}
+	if reading.Region == "" {
+		reading.Region = summedRegion(t.regionEvidence)
 	}
 	if classLengthDisputed(reading.Class, fields[1], vote.shortClassConflicts) {
 		reading.Class = ""
@@ -1933,6 +1938,7 @@ func (t *plateTrack) join(next *plateTrack) {
 		t.checkInitialLeadingDigit(t.startFrames[0], next.startFrames[0])
 	}
 	t.startFrames = nil
+	addRegionEvidence(&t.regionEvidence, next.regionEvidence)
 	for number, fields := range next.fields {
 		t.rememberFields(number, fields)
 	}

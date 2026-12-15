@@ -36,7 +36,7 @@ def onnx2tf(onnx_path: Path, calib: Path, work: Path, channels: int, precision: 
     o2t.convert(
         input_onnx_file_path=str(onnx_path),
         output_folder_path=str(work),
-        output_integer_quantized_tflite=True,
+        output_integer_quantized_tflite=precision == "int8",
         quant_type="per-channel",
         custom_input_op_name_np_data_path=[["image", str(calib), mean, std]],
         non_verbose=True,

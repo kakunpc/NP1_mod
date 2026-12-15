@@ -1,19 +1,20 @@
 {
-  "version": "numbershare-reader-v9-optional-field-refinement",
+  "version": "numbershare-reader-v11-r5",
   "files": {
     "detector.tflite": "1bb19cc7a0a5d965e165f31343aac89ab66c71066ff4e115894ccd709ec68c69",
     "ocr.tflite": "7addf80708a946b80b303028361f50cc850057490974e37f5e4d94cb8468dbd4",
-    "ocr-kana.tflite": "6d8a4fc8450451e2f9fa45865a6e61d2d2186df90db2564dfd52a1e4e692565f",
+    "ocr-kana.tflite": "a95f7b2ee320fb44d506ee766066bf6d403e77dda730b433fbad6f4063fbd8b3",
     "ocr-classification.tflite": "3d9291f9383c711c105617f0ca4462b442a247c1b9232fd3fd92a4c8a8650acf",
     "ppocrv6_rec.onnx": "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba",
     "ppocrv6_rec_np1_int8.onnx": "a5e36a46c48ce2d6edf3995e8118d689b35eacb71afaf4754ea491c19af9eceb",
     "ppocrv6_rec_np1_w8.mnn": "78456d902baf46e0358c51b515e420544af3a95aa8ef0b8a5a1909a60757b5db",
     "ppocr-dictionary.json": "b50d01361bea9087ccb896a6381c1a8334e2af14ae0f1036571bd06cdc3832bf",
-    "plate-model.json": "994b7552cd927be5a69863908e84997843fe17053cc1f44bfbe976ef4b18f050",
+    "plate-model.json": "a1e4def6f9483c9ab2c518ac2b8965404d9c36204a0a1fd578a081ce2aaa966e",
     "ppocrv5_r2-dictionary.json": "44a29474b35f02772248f5395a8402d542f206bf30918e96070a663a58edc970",
-    "ppocrv6s_r4_rec.onnx": "88479856b8ceb71f60c5e24470337c38773798736281c8af26c83428b9a5d4c0",
+    "ppocrv6s_r5_rec.onnx": "934941c9ca15e7b5257ac017756863c0dac33bf0ad7e9ddc18c1248d2002e137",
+    "ppocrv6s_r5_w128.tflite": "b86e7d0e00c7701181c9c5ff04b7bc2aed9d3994a91dd485d1350740c8ae5cc6",
+    "ppocrv6s_r5_w256.tflite": "2d0f96720c612554816bceffb23eca5f552a7f033d3333f96982b05b32b0f7d0",
     "ppocrv6s_r4_w128.tflite": "a72134b0b2fd7fe70a6195c258c2f452243fffa2d8044ac4476f33866bec5630",
-    "ppocrv6s_r4_w256.tflite": "2b3ba5378e1e38517d9bfeaa48607fb430cea9e5f559d5156a951ad2c5835184",
     "ocr-legacy.tflite": "19798fe401df176bf92288590f54e24df94bcf9fcb4a1d4931e35b34477f3262",
     "numeric-verifier.tflite": "0008da79e927e84b47b918b25bbd37dcc85c9be35017f9e3be35d57c25d98f5e",
     "align.tflite": "1b8da910073f833c3f5ab69dbb070eff51a46baa629010f16ca6364fa3ef3c1c",
@@ -99,12 +100,14 @@
     "reason": "XNNPACK candidate crashes on first width-95 input; CPU3 is faster and numerically close to CPU2"
   },
   "text_ocr_model": {
-    "file": "ppocrv6s_r4_rec.onnx",
+    "file": "ppocrv6s_r5_rec.onnx",
     "base": "PaddlePaddle/PP-OCRv6_small_rec (Apache-2.0)",
     "head": "pruned to the 273 characters used on Japanese plates (ppocrv5_r2-dictionary.json)",
-    "fine_tune": "group, region and kana balanced real sampling with rendered and generated synthetic plates; blank (abstain) targets for plates narrower than 34 px, ramping to full weight at 46 px; 3000 steps, CTC + KL distillation, BN frozen, p^2 confidence sharpening",
+    "encoder": "ppocrv6s_r4: group, region and kana balanced real sampling with rendered and generated synthetic plates; blank (abstain) targets for plates narrower than 34 px, ramping to full weight at 46 px; 3000 steps, CTC + KL distillation, BN frozen, p^2 confidence sharpening",
+    "output_layer": "r5: the r4 encoder unchanged; a new CTC output layer (r4 projection plus a 3-step local context adapter) trained on frozen r4 features. Top-row crops (region and class number) learn from human-checked real labels and a teacher fine-tuned on them with per-source class-frequency correction; kana crops are distilled from r4's own (p^2-sharpened) output so kana reads stay as before",
     "training_data": "owner photos and dash-camera crops (not shipped, not published), rendered synthetic plates, and photoreal synthetic plates generated from fictional plate text with image-edited condition variants (night glare, rain, dusk, tunnel lighting), kept only when a VLM read back every field",
-    "gpu_models": "ppocrv6s_r4_w128.tflite / ppocrv6s_r4_w256.tflite: the same weights as fixed-width float32 TFLite for the OpenCL GPU delegate (tools/plate/gpu/convert_rec_tflite.sh --attention)"
+    "gpu_models": "ppocrv6s_r5_w128.tflite / ppocrv6s_r5_w256.tflite: the same weights as fixed-width float32 TFLite for the OpenCL GPU delegate (tools/plate/gpu/convert_rec_tflite.sh --attention)",
+    "android": "ppocrv6s_r4_w128.tflite (r4 weights) is used by android-plate-recorder only"
   },
   "serial_check_model": "ppocrv6_rec_np1_int8.onnx (upstream INT8 PP-OCRv6, fastMaxInputWidth 128) with ppocrv6_rec.onnx as fall-back, used only for the serial-number check (textOcr.numberModel); ppocrv6_rec_np1_w8.mnn is not used by this configuration",
   "evaluation": "Fixed 182-plate replay: 147/182 correctly registered (80.8%), 0 wrong registrations."

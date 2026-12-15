@@ -1,3 +1,9 @@
+# NumberShare v11 / r5（numbershare-reader-v11-r5）
+
+上段（地名・分類番号）とかなを `ppocrv6s_r5_rec.onnx`（GPU用 `ppocrv6s_r5_w128.tflite` / `ppocrv6s_r5_w256.tflite`）で読みます。特徴抽出器はr4のままで、出力層だけを学習し直したものです。上段は人手で確認した実写の正解と、それで追加学習しデータ源ごとの文字頻度を補正した教師モデルから学び、かなはr4の出力を保つように学んでいます。かなは引き続き `ocr-kana.tflite` も併用します。
+
+上段の読取りで地名を補う条件は、事後確率0.99以上・1文字あたりのコスト2.0以下に絞っています（`textOcr.topRow`）。迷う地名は誤って埋めずに空欄のまま残します。
+
 # NumberShare v7 / low-resolution v6s（numbershare-reader-v7-lowres-v6s）
 
 PP-OCRv6 small を追加学習した `ppocrv6s_r4_rec.onnx` と、同じ重みのGPU用 `ppocrv6s_r4_w128.tflite` / `ppocrv6s_r4_w256.tflite` を使います。273文字のCTC出力と辞書 `ppocrv5_r2-dictionary.json` は従来と共通です。一連番号の読取り器は plate-v2 で、PP-OCRv6 INT8で照合します。

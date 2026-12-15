@@ -47,6 +47,10 @@ type EnginePlate struct {
 	LegacyScores        map[string]float64 `json:"legacyScores,omitempty"`
 	DigitEdges          *float64           `json:"digitEdges,omitempty"`
 
+	// Region log-likelihood excess of the leading candidates over the next
+	// one on a fully read frame; summed over a track to fill a blank region.
+	RegionEvidence map[string]float64 `json:"regionEvidence,omitempty"`
+
 	// Evidence from the digit classifier used to delay an uncertain first save.
 	LocalizedLeadConflict string `json:"localizedLeadConflict,omitempty"`
 

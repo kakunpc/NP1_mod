@@ -4,7 +4,7 @@
 
 | 項目 | 値 |
 | --- | --- |
-| エンジンSHA-256 | `64fc17a71f87923875c4a11a84a2207eb427f84d9b2d9cfe7bf633ffa4680ce6` |
+| エンジンSHA-256 | `8afc053c6d0d852e27fc3ed30517390e2d86271296235a8abf9da2dcf85a44ca` |
 | ONNX Runtime SHA-256 | `64e903a43a041240fd6bcffe0ac6d4fea47ef87bf24b9d097801bd00a9612a4b` |
 | 対象 | AArch64 Linux、glibc 2.28以降（NP1 202404231204のrootfs） |
 | ビルド | `bash tools/plate/build_engine.sh aarch64`（WSL / Linux x86_64、Apple Silicon macOS、`unzip` が必要）。zig 0.13.0、TensorFlow v2.16.1、MNN 3.2.5、nlohmann/json 3.11.3、ONNX Runtime 1.30.0 NuGetを固定して取得します |
