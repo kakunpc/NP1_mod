@@ -7,7 +7,12 @@ UNITS=/etc/systemd/system
 STAGE=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 UPDATE=$BASE/updates
 OWNER_WANTS=$UNITS/np1-owner-recovery.service.wants
+upgrade=0
 case ${1:-} in
+    --upgrade)
+        test "$#" = 1
+        upgrade=1
+        ;;
     --official)
         test "$#" = 1
         IFS= read -r key < "$STAGE/tools/official-update.pub"
@@ -26,14 +31,22 @@ test -f "$UNITS/np1-control.service"
 cmp "$UNITS/np1-control.service" "/overlay$UNITS/np1-control.service"
 cd "$STAGE"
 sha256sum -c SHA256SUMS >/dev/null
-cmp bin/ncc "$BASE/bin/ncc" || { echo 'Deploy and verify this NCC build before installing the updater' >&2; exit 1; }
 chmod 0755 bin/ncc
-printf '%s\n' "$repository" | grep -Eq '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$'
 test ! -L "$UPDATE"
 mkdir -m 0700 -p "$UPDATE"
 exec 5>"$BASE/recovery/ncc-update.lock"
 flock -n 5 || exit 75
 test ! -e "$UPDATE/transaction.json" || { echo 'An interrupted update must be recovered first' >&2; exit 1; }
+if test "$upgrade" = 1; then
+    test -f "$UPDATE/public.key" && test ! -L "$UPDATE/public.key"
+    test -f "$UPDATE/repository" && test ! -L "$UPDATE/repository"
+    test -f "$BASE/bin/ncc-updater" && test ! -L "$BASE/bin/ncc-updater"
+    IFS= read -r key < "$UPDATE/public.key"
+    IFS= read -r repository < "$UPDATE/repository"
+else
+    cmp bin/ncc "$BASE/bin/ncc" || { echo 'Deploy and verify this NCC build before installing the updater' >&2; exit 1; }
+fi
+printf '%s\n' "$repository" | grep -Eq '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$'
 INPUT=$(mktemp "$UPDATE/.enrollment.XXXXXX")
 trap 'rm -f "$INPUT"' 0
 BACKUP=$(mktemp -d "$BASE/recovery/updater.XXXXXX")
@@ -93,7 +106,7 @@ cp "$INPUT" "$UPDATE/public.key"
 printf '%s\n' "$repository" > "$UPDATE/repository"
 cp tools/verify.sh "$UPDATE/verify.sh"
 chmod 0600 "$UPDATE/verify.sh"
-cp "$BASE/bin/ncc" "$BASE/bin/ncc-updater.new"
+cp bin/ncc "$BASE/bin/ncc-updater.new"
 chmod 0755 "$BASE/bin/ncc-updater.new"
 mv -f "$BASE/bin/ncc-updater.new" "$BASE/bin/ncc-updater"
 for unit in $SERVICES; do
@@ -120,6 +133,7 @@ for attempt in 1 2 3 4 5; do
     sleep 1
 done
 test -S /run/np1-control-update/control.sock
-cmp "$BASE/bin/ncc" "$BASE/bin/ncc-updater"
+cmp bin/ncc "$BASE/bin/ncc-updater"
+cmp bin/ncc /run/np1-control-update/ncc-updater
 sync
 echo 'NP1CC updater installed. Public key, units, and control socket verified.'

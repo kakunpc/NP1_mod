@@ -70,7 +70,7 @@ func (d device) listen() (*net.UnixListener, error) {
 }
 
 func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
-	if !validURL(address, false) || limit < 1 || limit > maxAsset {
+	if !validURL(address, false) || limit < 1 || limit > maxPlate {
 		return errors.New("更新ファイルを取得できません")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -99,7 +99,7 @@ func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64,
 }
 
 func Fetch(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
-	if os.Geteuid() == 0 || limit < 1 || limit > maxAsset {
+	if os.Geteuid() == 0 || limit < 1 || limit > maxPlate {
 		return errors.New("invalid update fetch invocation")
 	}
 	dialer := &net.Dialer{Timeout: 12 * time.Second}
@@ -215,6 +215,12 @@ func (d device) stage(ctx context.Context, fetch downloadFunc, wifiOnly bool, it
 	m := item.meta
 	var disk unix.Statfs_t
 	required := m.AssetSize + 2*m.BinarySize + maxBinary + (8 << 20)
+	if m.Plate != nil {
+		required += m.Plate.AssetSize + maxPlate
+		for _, file := range m.Plate.Files {
+			required += 2 * file.Size
+		}
+	}
 	if err := unix.Statfs(d.file("."), &disk); err != nil || disk.Bavail < uint64((required+int64(disk.Bsize)-1)/int64(disk.Bsize)) {
 		return errors.New("本体の更新用空き容量が足りません")
 	}
@@ -240,6 +246,11 @@ func (d device) stage(ctx context.Context, fetch downloadFunc, wifiOnly bool, it
 		return errors.New("更新パッケージを展開できません")
 	}
 	defer archive.Close()
+	if m.Plate != nil {
+		if err := d.stagePlate(ctx, fetch, wifiOnly, item); err != nil {
+			return err
+		}
+	}
 	return durableFile(d.file("candidate.ncc"), 0700, func(out io.Writer) error {
 		hash.Reset()
 		n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(archive, m.BinarySize+1))
@@ -256,7 +267,11 @@ var errUpdateNotReady = errors.New("純正サービスの起動完了後に更�
 var stockUnits = []string{"app-@Communication.service", "app-@DriveRec.service", "app-@ImageRecog.service", "app-@Voice.service", "qmmf-server.service"}
 
 func (d device) lock() (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(d.base, "recovery", "ncc-update.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	return d.lockFile("ncc-update.lock")
+}
+
+func (d device) lockFile(name string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(d.base, "recovery", name), os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -268,9 +283,10 @@ func (d device) lock() (*os.File, error) {
 }
 
 type transaction struct {
-	PreviousSHA  string `json:"previousSha"`
-	CandidateSHA string `json:"candidateSha"`
-	LEDWasActive bool   `json:"ledWasActive"`
+	PreviousSHA  string            `json:"previousSha"`
+	CandidateSHA string            `json:"candidateSha"`
+	LEDWasActive bool              `json:"ledWasActive"`
+	Plate        *plateTransaction `json:"plate,omitempty"`
 }
 
 func command(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -394,6 +410,19 @@ func (d device) apply(ctx context.Context, m manifest) error {
 	}
 	_, ledErr := command(preflight, "systemctl", "is-active", "--quiet", "np1-control-led.service")
 	txn := transaction{PreviousSHA: oldHash, CandidateSHA: m.BinarySHA, LEDWasActive: ledErr == nil}
+	var plateStage string
+	if m.Plate != nil {
+		plateLock, err := d.lockFile(".plate-engine-update.lock")
+		if err != nil {
+			return err
+		}
+		defer plateLock.Close()
+		plateStage, txn.Plate, err = d.preparePlate(preflight, m.Plate)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(plateStage)
+	}
 	if err := copyBinary(d.binary(), d.file("previous.ncc"), 0700); err != nil {
 		return errors.New("更新前のバイナリをバックアップできません")
 	}
@@ -402,7 +431,7 @@ func (d device) apply(ctx context.Context, m manifest) error {
 	}
 	applyCtx, stop := context.WithTimeout(ctx, 3*time.Minute)
 	defer stop()
-	if err := d.switchAndVerify(applyCtx, m, before, txn.LEDWasActive); err != nil {
+	if err := d.switchAndVerify(applyCtx, m, before, txn, plateStage); err != nil {
 		log.Printf("verifying NP1CC update: %v", err)
 		recovery, stop := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer stop()
@@ -415,11 +444,16 @@ func (d device) apply(ctx context.Context, m manifest) error {
 	return d.clearTransaction()
 }
 
-func (d device) switchAndVerify(ctx context.Context, m manifest, before []byte, led bool) error {
+func (d device) switchAndVerify(ctx context.Context, m manifest, before []byte, txn transaction, plateStage string) error {
 	if err := copyBinary(d.file("candidate.ncc"), d.binary(), 0755); err != nil {
 		return err
 	}
-	if err := d.restartAndVerify(ctx, m.BinarySHA, led); err != nil {
+	if txn.Plate != nil {
+		if err := d.switchPlate(ctx, m, txn.Plate.WasActive, plateStage); err != nil {
+			return err
+		}
+	}
+	if err := d.restartAndVerify(ctx, m.BinarySHA, txn.LEDWasActive); err != nil {
 		return err
 	}
 	after, err := captureUnits(ctx)
@@ -433,7 +467,12 @@ func (d device) clearTransaction() error {
 	if err := os.Remove(d.file("transaction.json")); err != nil {
 		return err
 	}
-	return syncDir(d.file("."))
+	if err := syncDir(d.file(".")); err != nil {
+		return err
+	}
+	_ = os.RemoveAll(d.file("previous-plate"))
+	_ = os.RemoveAll(d.file("staged-plate"))
+	return nil
 }
 
 func (d device) restore(ctx context.Context, txn transaction, restart bool) error {
@@ -442,6 +481,11 @@ func (d device) restore(ctx context.Context, txn transaction, restart bool) erro
 	}
 	if err := copyBinary(d.file("previous.ncc"), d.binary(), 0755); err != nil {
 		return err
+	}
+	if txn.Plate != nil {
+		if err := d.restorePlate(ctx, txn.Plate, restart); err != nil {
+			return err
+		}
 	}
 	if restart {
 		if err := d.restartAndVerify(ctx, txn.PreviousSHA, txn.LEDWasActive); err != nil {
@@ -465,6 +509,13 @@ func (d device) recover(ctx context.Context, restart bool) error {
 		return err
 	}
 	defer lock.Close()
+	if txn.Plate != nil {
+		plateLock, err := d.lockFile(".plate-engine-update.lock")
+		if err != nil {
+			return err
+		}
+		defer plateLock.Close()
+	}
 	var s state
 	s.Settings.Mode = modeCheck
 	if err := readJSON(d.file("state.json"), &s); err != nil && !os.IsNotExist(err) {
@@ -476,7 +527,7 @@ func (d device) recover(ctx context.Context, restart bool) error {
 	}
 	s.Result, s.Message = "recovered", "中断された更新から直前の版に復旧しました"
 	s.Pending, s.FailedSHA = nil, txn.CandidateSHA
-	_ = os.Remove(d.file("candidate.ncc"))
+	d.removeCandidate()
 	return durableJSON(d.file("state.json"), s)
 }
 

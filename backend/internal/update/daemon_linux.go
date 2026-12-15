@@ -156,7 +156,7 @@ func (d *daemon) handler() http.Handler {
 				return
 			}
 			if next.Pending == nil {
-				_ = os.Remove(d.dev.file("candidate.ncc"))
+				d.dev.removeCandidate()
 			}
 		}
 		updateReply(w, http.StatusOK, d.statusLocked())
@@ -345,6 +345,9 @@ func (d *daemon) compatible(m manifest, s *state) error {
 			return errors.New("録画連携の構成が更新パッケージに対応していません")
 		}
 	}
+	if m.Plate != nil {
+		return d.dev.checkPlateRequirements(m.Plate)
+	}
 	return nil
 }
 
@@ -356,18 +359,18 @@ func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 	}
 	if err != nil {
 		next.Pending = nil
-		_ = os.Remove(d.dev.file("candidate.ncc"))
+		d.dev.removeCandidate()
 		return err
 	}
 	err = d.dev.apply(ctx, m)
 	if errors.Is(err, errUpdateBusy) || errors.Is(err, errUpdateNotReady) {
 		if next.Pending == nil {
-			_ = os.Remove(d.dev.file("candidate.ncc"))
+			d.dev.removeCandidate()
 		}
 		return err
 	}
 	next.Pending = nil
-	_ = os.Remove(d.dev.file("candidate.ncc"))
+	d.dev.removeCandidate()
 	if err != nil {
 		next.FailedSHA = m.BinarySHA
 		return err

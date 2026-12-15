@@ -19,6 +19,7 @@ NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/overlay/owner-apps/np1-control/bin /overlay/owner-apps/np1-control/recovery /overlay/owner-apps/np1-control/updates /run/np1-control-update
+ReadWritePaths=-/overlay/owner-apps/np1-control/plate
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]

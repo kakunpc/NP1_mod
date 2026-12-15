@@ -17,14 +17,16 @@ import (
 )
 
 const (
-	Version      = "0.9.0"
+	Version      = "0.9.1"
 	Socket       = "/run/np1-control-update/control.sock"
 	manifestName = "np1cc-update.json"
 	sigName      = "np1cc-update.json.sig"
 	assetName    = "np1cc-update-linux-arm64.gz"
+	plateName    = "np1cc-update-plate.zip"
 	maxMetadata  = 64 << 10
 	maxBinary    = 48 << 20
 	maxAsset     = 32 << 20
+	maxPlate     = 96 << 20
 )
 
 var (
@@ -33,20 +35,61 @@ var (
 )
 
 type manifest struct {
-	Schema     int      `json:"schema"`
-	Product    string   `json:"product"`
-	Target     string   `json:"target"`
-	Version    string   `json:"version"`
-	MinUpdater int      `json:"minUpdater"`
-	From       []string `json:"fromSha256"`
-	DriveRec   string   `json:"driveRecSha256"`
-	Hook       string   `json:"hookSha256"`
-	Injector   string   `json:"injectorSha256"`
-	Asset      string   `json:"asset"`
-	AssetSize  int64    `json:"assetSize"`
-	AssetSHA   string   `json:"assetSha256"`
-	BinarySize int64    `json:"binarySize"`
-	BinarySHA  string   `json:"binarySha256"`
+	Schema     int            `json:"schema"`
+	Product    string         `json:"product"`
+	Target     string         `json:"target"`
+	Version    string         `json:"version"`
+	MinUpdater int            `json:"minUpdater"`
+	From       []string       `json:"fromSha256"`
+	DriveRec   string         `json:"driveRecSha256"`
+	Hook       string         `json:"hookSha256"`
+	Injector   string         `json:"injectorSha256"`
+	Asset      string         `json:"asset"`
+	AssetSize  int64          `json:"assetSize"`
+	AssetSHA   string         `json:"assetSha256"`
+	BinarySize int64          `json:"binarySize"`
+	BinarySHA  string         `json:"binarySha256"`
+	Plate      *plateManifest `json:"plate,omitempty"`
+}
+
+type plateManifest struct {
+	AssetSize int64             `json:"assetSize"`
+	AssetSHA  string            `json:"assetSha256"`
+	Files     []plateFile       `json:"files"`
+	Requires  map[string]string `json:"requires"`
+}
+
+type plateFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+	SHA  string `json:"sha256"`
+}
+
+var plateModelPath = regexp.MustCompile(`^models/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:tflite|onnx|mnn|json|md|txt)|notices/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.txt)$`)
+
+func validPlatePath(path string) bool {
+	return path == "plate-engine" || plateModelPath.MatchString(path)
+}
+
+func validPlateManifest(p *plateManifest) bool {
+	if p == nil || p.AssetSize < 1 || p.AssetSize > maxPlate || !hashValid(p.AssetSHA) || len(p.Files) == 0 || len(p.Files) > 64 || len(p.Requires) > 64 {
+		return false
+	}
+	seen := make(map[string]bool)
+	var size int64
+	for _, file := range p.Files {
+		if !validPlatePath(file.Path) || file.Path == "models/detector.tflite" || seen[file.Path] || file.Size < 1 || file.Size > maxPlate || !hashValid(file.SHA) {
+			return false
+		}
+		seen[file.Path] = true
+		size += file.Size
+	}
+	for path, hash := range p.Requires {
+		if path != "libonnxruntime.so.1.30.0" && !validPlatePath(path) || seen[path] || !hashValid(hash) {
+			return false
+		}
+	}
+	return size <= maxPlate && seen["plate-engine"] && seen["models/plate-model.json"] && p.Requires["models/detector.tflite"] != ""
 }
 
 func hashValid(value string) bool {
@@ -59,10 +102,13 @@ func verifyManifest(raw, sig []byte, key ed25519.PublicKey) (manifest, error) {
 	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, raw, sig) {
 		return m, errors.New("更新情報の署名が一致しません")
 	}
-	if err := json.Unmarshal(raw, &m); err != nil || m.Schema != 1 || m.Product != "np1cc" ||
-		m.Target != "linux/arm64" || m.MinUpdater != 1 || !stableTag.MatchString("v"+m.Version) ||
+	if err := json.Unmarshal(raw, &m); err != nil || m.Product != "np1cc" ||
+		m.Target != "linux/arm64" || !stableTag.MatchString("v"+m.Version) ||
 		m.Asset != assetName || m.AssetSize < 1 || m.AssetSize > maxAsset || m.BinarySize < 1 || m.BinarySize > maxBinary ||
 		!hashValid(m.AssetSHA) || !hashValid(m.BinarySHA) || !hashValid(m.DriveRec) || !hashValid(m.Hook) || !hashValid(m.Injector) || len(m.From) == 0 {
+		return m, errors.New("未対応の更新パッケージです")
+	}
+	if !(m.Schema == 1 && m.MinUpdater == 1 && m.Plate == nil || m.Schema == 2 && m.MinUpdater == 2 && validPlateManifest(m.Plate)) {
 		return m, errors.New("未対応の更新パッケージです")
 	}
 	for _, hash := range m.From {
@@ -158,14 +204,15 @@ func downloadHTTP(ctx context.Context, client *http.Client, address string, limi
 }
 
 type candidate struct {
-	Version string `json:"version"`
-	Notes   string `json:"notes,omitempty"`
-	Size    int64  `json:"size,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	url     string
-	raw     []byte
-	sig     []byte
-	meta    manifest
+	Version  string `json:"version"`
+	Notes    string `json:"notes,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	url      string
+	plateURL string
+	raw      []byte
+	sig      []byte
+	meta     manifest
 }
 
 func releases(ctx context.Context, fetch downloadFunc, repository string, wifiOnly bool, current string) ([]githubRelease, error) {
@@ -224,5 +271,12 @@ func releaseCandidate(ctx context.Context, fetch downloadFunc, key ed25519.Publi
 		return item, nil
 	}
 	item.Size, item.url = item.meta.AssetSize, assets[assetName]
+	if item.meta.Plate != nil {
+		item.plateURL = assets[plateName]
+		if item.plateURL == "" {
+			item.Reason = "認識モデルの更新ファイルが見つかりません"
+		}
+		item.Size += item.meta.Plate.AssetSize
+	}
 	return item, nil
 }
