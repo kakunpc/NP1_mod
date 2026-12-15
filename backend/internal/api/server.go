@@ -95,6 +95,7 @@ type Server struct {
 	pics        *picsService
 	numberShare *numbershare.Service
 	tailnet     tailnetHosts
+	https       localHTTPS
 }
 
 func New(c config.Config) *Server {
@@ -121,6 +122,7 @@ func New(c config.Config) *Server {
 		s.settings.CellularLimitBytes = "0"
 	}
 	s.settings.MapThemes = normalizeMapThemes(s.settings.MapThemes)
+	s.https.init(c.StateDir)
 	s.routes()
 	return s
 }
@@ -275,6 +277,9 @@ func (s *Server) observation(key string) http.HandlerFunc {
 }
 func (s *Server) routes() {
 	s.nasBackupRoutes()
+	s.mux.HandleFunc("GET /api/v1/settings/https", s.localHTTPSHandler)
+	s.mux.HandleFunc("GET /api/v1/settings/https/root.cer", s.localHTTPSHandler)
+	s.mux.HandleFunc("PUT /api/v1/settings/https", s.localHTTPSHandler)
 	s.mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.NetworkTrust {
 			fail(w, 410, "NETWORK_AUTH_ONLY", "Webパスワードは不要です")

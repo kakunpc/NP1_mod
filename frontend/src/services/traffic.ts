@@ -28,6 +28,9 @@ function refreshVisible(){
  now.value=Date.now()
  return refresh()
 }
+function resumeTraffic(){
+ if(!document.hidden)return refreshTrafficNow()
+}
 export function refreshTrafficNow(){
  inflight?.abort()
  inflight=undefined
@@ -42,16 +45,16 @@ export function useTraffic(summary:()=>Summary){
   if(users++!==0)return
   refreshVisible()
   timer=setInterval(refreshVisible,2000)
-  document.addEventListener('visibilitychange',refreshVisible)
-  window.addEventListener('online',refreshVisible)
-  window.addEventListener('pageshow',refreshVisible)
+  document.addEventListener('visibilitychange',resumeTraffic)
+  window.addEventListener('online',resumeTraffic)
+  window.addEventListener('pageshow',resumeTraffic)
  })
  onUnmounted(()=>{
   if(--users!==0)return
   clearInterval(timer)
-  document.removeEventListener('visibilitychange',refreshVisible)
-  window.removeEventListener('online',refreshVisible)
-  window.removeEventListener('pageshow',refreshVisible)
+  document.removeEventListener('visibilitychange',resumeTraffic)
+  window.removeEventListener('online',resumeTraffic)
+  window.removeEventListener('pageshow',resumeTraffic)
   inflight?.abort()
   inflight=undefined
   latest.value=undefined

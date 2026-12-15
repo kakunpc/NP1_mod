@@ -16,6 +16,7 @@ import Dashboard from './components/Dashboard.vue'
 import TrafficUsage from './components/TrafficUsage.vue'
 import NativeSettings from './components/NativeSettings.vue'
 import NativeOperations from './components/NativeOperations.vue'
+import LocalHTTPS from './components/LocalHTTPS.vue'
 import OTASettings from './components/OTASettings.vue'
 import NP1CCUpdate from './components/NP1CCUpdate.vue'
 import NP1CCUpdateNotice from './components/NP1CCUpdateNotice.vue'
@@ -184,10 +185,23 @@ function checkEventStream(resumed:boolean){
 }
 function checkUpdates(resumed=false){
  if(!logged.value||document.hidden)return
- if(resumed||Date.now()-lastSummaryStarted>=summaryFallbackMs)void refresh()
+ if(resumed||Date.now()-lastSummaryStarted>=(connected.value?summaryFallbackMs:5000))void refresh()
  checkEventStream(resumed)
 }
-function resumeUpdates(){checkUpdates(true)}
+// A connection opened on the previous network can remain pending after the
+// browser comes back online. Replace live reads only, never replay writes.
+function resumeUpdates(event:Event){
+ if(!logged.value||document.hidden)return
+ if(event.type==='online'||event.type==='visibilitychange'||(event as PageTransitionEvent).persisted){
+  summaryRequest?.abort()
+  summaryRequest=undefined
+  sessionRequest?.abort()
+  sessionRequest=undefined
+  closeEventStream()
+  backoff=2000
+ }
+ checkUpdates(true)
+}
 async function refreshFromToolbar(){
  if(!logged.value||manualRefreshing.value)return
  manualRefreshing.value=true
@@ -335,7 +349,7 @@ onUnmounted(()=>{
  <template v-else-if="view==='logs'"><section class="panel"><div class="panel-head"><h2>操作履歴</h2><button class="text-button" @click="loadPage"><RefreshCw :size="14"/>更新</button></div><pre class="audit-log">{{logs||'まだ操作履歴がありません'}}</pre></section></template>
 
  <PicsPage v-else-if="view==='pics'"/>
- <template v-else-if="view==='settings'"><NP1CCUpdate/><OTASettings/><div class="card-grid two"><section class="panel"><div class="panel-head"><h2>表示設定</h2><span class="muted">rev. {{settings.revision}}</span></div><div class="settings-body"><label>テーマ<select v-model="themeDraft"><option value="system">システムに合わせる</option><option value="light">ライト</option><option value="dark">ダーク</option></select></label><label v-for="view in mapViews" :key="view.id">{{view.name}}の地図<select v-model="mapThemeDraft[view.id]"><option v-for="theme in mapThemes" :key="theme.id" :value="theme.id">{{theme.name}}</option></select></label><button class="primary" @click="dialog='settings'" :disabled="themeDraft===settings.theme&&!mapThemesDirty">変更を確認</button><div class="layout-prefs"><label>PCのメニュー位置<select v-model="navLayout"><option value="top">上部（フローティング）</option><option value="side">左側（サイドバー）</option></select></label><label>ダッシュボードの表示<select v-model="dashboardMode"><option value="overview">概要（地図と要点）</option><option value="detail">詳細（すべての情報）</option></select></label><p>メニュー位置とダッシュボードの表示は、すぐに切り替わり、このブラウザーに保存します。スマートフォンでは下部のメニューを表示します。</p></div></div></section><section class="panel"><div class="panel-head"><h2>表示設定のバックアップ</h2><ShieldCheck :size="17"/></div><div class="settings-body"><p>画面で設定した内容（表示、前面LED、ナンバー認識と読み上げ、VOICEVOX、NAS、ホットスポット、Wi-Fi、APN、回線切替、このブラウザーの表示設定）をファイルに保存・復元します。パスワードやAPIキーも含まれます。</p><button class="secondary" @click="exportBackup"><Download :size="16"/>エクスポート</button><label class="upload-label">バックアップを検証<input type="file" accept="application/json,.json" @change="checkRestore"></label><template v-if="restoreDiff"><pre>{{restoreDiff}}</pre><button class="primary" @click="applyRestore">この差分で復元する</button></template></div></section></div></template>
+ <template v-else-if="view==='settings'"><NP1CCUpdate/><OTASettings/><LocalHTTPS/><div class="card-grid two"><section class="panel"><div class="panel-head"><h2>表示設定</h2><span class="muted">rev. {{settings.revision}}</span></div><div class="settings-body"><label>テーマ<select v-model="themeDraft"><option value="system">システムに合わせる</option><option value="light">ライト</option><option value="dark">ダーク</option></select></label><label v-for="view in mapViews" :key="view.id">{{view.name}}の地図<select v-model="mapThemeDraft[view.id]"><option v-for="theme in mapThemes" :key="theme.id" :value="theme.id">{{theme.name}}</option></select></label><button class="primary" @click="dialog='settings'" :disabled="themeDraft===settings.theme&&!mapThemesDirty">変更を確認</button><div class="layout-prefs"><label>PCのメニュー位置<select v-model="navLayout"><option value="top">上部（フローティング）</option><option value="side">左側（サイドバー）</option></select></label><label>ダッシュボードの表示<select v-model="dashboardMode"><option value="overview">概要（地図と要点）</option><option value="detail">詳細（すべての情報）</option></select></label><p>メニュー位置とダッシュボードの表示は、すぐに切り替わり、このブラウザーに保存します。スマートフォンでは下部のメニューを表示します。</p></div></div></section><section class="panel"><div class="panel-head"><h2>表示設定のバックアップ</h2><ShieldCheck :size="17"/></div><div class="settings-body"><p>画面で設定した内容（表示、前面LED、ナンバー認識と読み上げ、VOICEVOX、NAS、ホットスポット、Wi-Fi、APN、回線切替、このブラウザーの表示設定）をファイルに保存・復元します。パスワードやAPIキーも含まれます。</p><button class="secondary" @click="exportBackup"><Download :size="16"/>エクスポート</button><label class="upload-label">バックアップを検証<input type="file" accept="application/json,.json" @change="checkRestore"></label><template v-if="restoreDiff"><pre>{{restoreDiff}}</pre><button class="primary" @click="applyRestore">この差分で復元する</button></template></div></section></div></template>
  <template v-else><section class="panel empty-state"><Users :size="36" stroke-width="1"/><h2>実機の取得経路を調査しています</h2><p>DHCP lease・接続端末の取得方法を確認するまで、推定した端末一覧は表示しません。</p><button class="secondary" @click="go('settings')">対応状況を見る<ArrowUpRight :size="15"/></button></section></template>
  <div v-if="advanced" class="panel space-top"><div class="panel-head"><h2>取得メタデータ</h2><span class="tag">SOURCE / FRESHNESS</span></div><div class="table-wrap"><table><thead><tr><th>項目</th><th>状態</th><th>更新日時</th><th>取得元</th></tr></thead><tbody><tr v-for="(o,k) in summary" :key="k"><td>{{k}}</td><td>{{o.status}}</td><td class="nowrap">{{date(o.observedAt)}}</td><td>{{o.source}}</td></tr></tbody></table></div></div>
  <footer v-if="!stage" class="page-footer"><span>NP1 Control Center <span class="version">{{appVersion}}</span></span></footer>

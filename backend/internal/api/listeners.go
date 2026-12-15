@@ -70,7 +70,8 @@ func managementAddresses(c config.Config) map[string]bool {
 
 // ServeManagement binds only explicit management interface addresses, and follows address changes.
 // Never bind 0.0.0.0 or expose the web listener on WWAN interfaces.
-func ServeManagement(ctx context.Context, c config.Config, h http.Handler) error {
+func (s *Server) ServeManagement(ctx context.Context) error {
+	c, h := s.cfg, s.Handler()
 	cert, e := tls.LoadX509KeyPair(c.Certificate, c.Key)
 	if e != nil {
 		return e
@@ -89,6 +90,9 @@ func ServeManagement(ctx context.Context, c config.Config, h http.Handler) error
 		mu.Lock()
 		defer mu.Unlock()
 		desired := managementAddresses(c)
+		if err := s.https.reconcile(s.managementSANs(desired), time.Now()); err != nil {
+			log.Print("management HTTPS certificate refresh failed")
+		}
 		for addr, s := range active {
 			if !desired[addr] {
 				_ = s.Close()
@@ -120,7 +124,7 @@ func ServeManagement(ctx context.Context, c config.Config, h http.Handler) error
 			scheme := "http"
 			if secure {
 				scheme = "https"
-				l = tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}})
+				l = tls.NewListener(l, s.managementTLS(&cert))
 			}
 			log.Printf("NCC network-trust interface: %s://%s", scheme, addr)
 			go func(addr string, s *http.Server, l net.Listener) {

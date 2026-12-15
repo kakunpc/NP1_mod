@@ -95,10 +95,32 @@ test.describe('live updates recover in the open tab',()=>{
   await expect.poll(()=>state.sessionReads).toBe(3)
  })
 
+ test('online replaces stalled reads and an apparently open event stream immediately',async({page})=>{
+  const state=await open(page)
+  await expect(page.getByRole('heading',{name:'Fixture Carrier'})).toBeVisible()
+  await expect(page.locator('.cellular-usage-month')).toContainText('4 GB')
+  state.summary='waiting'
+  state.traffic='waiting'
+  await Promise.all([
+   page.waitForRequest('**/api/v1/system/summary'),
+   page.waitForRequest('**/api/v1/traffic/usage'),
+   page.evaluate(()=>window.dispatchEvent(new Event('pageshow'))),
+  ])
+  state.summary='online'
+  state.traffic='online'
+  state.carrier='New Network'
+  state.monthRX='6000000000'
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await expect(page.getByRole('heading',{name:'New Network'})).toBeVisible()
+  await expect(page.locator('.cellular-usage-month')).toContainText('7 GB')
+  await expect.poll(()=>state.sessionReads).toBe(2)
+ })
  test('a stalled request releases both live reads after their deadline',async({page})=>{
   const state=await open(page)
   const usage=page.locator('.cellular-usage-foot')
   await expect(usage).toContainText('最終更新')
+  await expect(page.getByRole('heading',{name:'Fixture Carrier'})).toBeVisible()
+  await expect(page.locator('.cellular-usage-month')).toContainText('4 GB')
   state.summary='waiting'
   state.traffic='waiting'
   await Promise.all([
