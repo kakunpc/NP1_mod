@@ -114,7 +114,7 @@ func verifyManifest(raw, sig []byte, key ed25519.PublicKey) (manifest, error) {
 	if !(m.Schema == 1 && m.MinUpdater == 1 && m.Plate == nil || m.Schema == 2 && m.MinUpdater == 2 && validPlateManifest(m.Plate) && m.Full == nil) {
 		return m, errors.New("未対応の更新パッケージです")
 	}
-	if m.Full != nil && !validFullManifest(m) {
+	if m.Full != nil && (!validFullManifest(m) || !verifyKeyTransition(m, key)) {
 		return m, errors.New("配備一式の更新情報が不正です")
 	}
 	for _, hash := range m.From {

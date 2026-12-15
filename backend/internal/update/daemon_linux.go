@@ -92,6 +92,11 @@ func (d *daemon) statusLocked() status {
 	if s.Pending != nil {
 		view.PendingVersion = s.Pending.Version
 	}
+	var full fullBootQueue
+	if readJSON(d.dev.file(fullBootPlan), &full) == nil {
+		view.PendingVersion = full.Version
+		view.Result, view.Message = "queued", "録画連携を含む配備一式は次回の本体起動時に適用します"
+	}
 	return view
 }
 
@@ -145,7 +150,24 @@ func (d *daemon) handler() http.Handler {
 		}
 		next := d.state
 		next.Settings = settings{Mode: opts.Mode, Allow4G: *opts.Allow4G}
-		if next.Settings != d.state.Settings {
+		cancelledFull := false
+		if opts.Mode == modeOff {
+			if _, err := os.Lstat(d.dev.file(fullBootPlan)); err == nil {
+				lock, err := d.dev.lock()
+				if err != nil {
+					updateError(w, http.StatusConflict, "更新処理を実行中です")
+					return
+				}
+				defer lock.Close()
+				if err := d.dev.cancelFullBoot(); err != nil {
+					updateError(w, http.StatusInternalServerError, "更新予約を取り消せません")
+					return
+				}
+				cancelledFull = true
+				next.Result, next.Message = "cancelled", "次回起動時の更新予約を取り消しました"
+			}
+		}
+		if next.Settings != d.state.Settings || cancelledFull {
 			next.NextCheck = time.Time{}
 			if opts.Mode != modeBoot && next.Pending != nil {
 				next.Pending = nil
@@ -176,6 +198,10 @@ func (d *daemon) handler() http.Handler {
 				updateError(w, http.StatusConflict, "更新処理を実行中です")
 				return
 			}
+			if _, err := os.Lstat(d.dev.file(fullBootPlan)); err == nil && action == "apply" {
+				updateError(w, http.StatusConflict, "録画連携を含む更新は次回の本体起動時に適用します")
+				return
+			}
 			if request.Version != "" && d.state.Pending != nil && d.state.Pending.Version != request.Version {
 				updateError(w, http.StatusConflict, "別の版が予約済みです。予約を取り消してから更新してください")
 				return
@@ -198,6 +224,20 @@ func (d *daemon) startLocked(action, version string) {
 func (d *daemon) tick() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if _, err := os.Lstat(d.dev.file(fullBootPlan)); err == nil {
+		return
+	}
+	var txn fullTransaction
+	if readJSON(d.dev.file(fullMarker), &txn) == nil {
+		if txn.BootID == d.boot {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := launchFull(ctx, txn.Version, false); err != nil {
+				log.Printf("resuming owner update after boot: %v", err)
+			}
+		}
+		return
+	}
 	if action := scheduledAction(d.state, d.phase, d.boot, time.Now()); action != "" {
 		d.startLocked(action, "")
 	}
@@ -335,15 +375,18 @@ func (d *daemon) compatible(m manifest, s *state) error {
 		return errors.New("この更新は前回失敗しました。手動配備で確認してください")
 	}
 	current, err := fileHash(d.dev.binary(), maxBinary)
-	if err != nil || !slices.Contains(m.From, current) || !otapolicy.FirmwareMatches() {
+	if err != nil || !slices.Contains(m.From, current) {
 		return errors.New("この導入状態には手動配備が必要です")
 	}
 	if m.Full != nil {
-		if !fileMatches("/usr/local/bin/DriveRec", m.DriveRec, 128<<20) ||
+		if !fullFirmwareMatches(m) ||
 			m.Full.retainsDetector() && !fileMatches(filepath.Join(d.dev.base, retainedDetector), m.Full.Detector, maxPlate) {
 			return errors.New("録画または認識の既設構成が配備一式の更新に対応していません")
 		}
 		return nil
+	}
+	if !otapolicy.FirmwareMatches() {
+		return errors.New("この導入状態には手動配備が必要です")
 	}
 	for _, file := range []struct{ path, hash string }{
 		{"/usr/local/bin/DriveRec", m.DriveRec},

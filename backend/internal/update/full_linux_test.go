@@ -125,7 +125,7 @@ func TestFullRecoveryRestoresBinaryUpdaterAndUnit(t *testing.T) {
 	if err := durableJSON(d.file("state.json"), state{Settings: settings{Mode: modeCheck}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.saveFullBackup(context.Background(), m, previous, units); err != nil {
+	if _, err := d.saveFullBackup(m, previous, units, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{current, updater, unit, d.platePath("plate-engine")} {

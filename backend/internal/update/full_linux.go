@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/np1-control-center/ncc/internal/otapolicy"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,9 +28,10 @@ const (
 )
 
 type fullBackup struct {
-	Path string      `json:"path"`
-	SHA  string      `json:"sha256,omitempty"`
-	Mode os.FileMode `json:"mode,omitempty"`
+	Path  string      `json:"path"`
+	SHA   string      `json:"sha256,omitempty"`
+	Mode  os.FileMode `json:"mode,omitempty"`
+	Owner *fileOwner  `json:"owner,omitempty"`
 }
 
 type fullTransaction struct {
@@ -39,6 +39,8 @@ type fullTransaction struct {
 	Candidate string       `json:"candidate"`
 	Files     []fullBackup `json:"files"`
 	Active    []string     `json:"active"`
+	BootID    string       `json:"verifyBoot,omitempty"`
+	Engine    string       `json:"engineSha256,omitempty"`
 }
 
 // launchFull runs the installed, signed owner binary in the service manager,
@@ -143,7 +145,7 @@ func fullRelease(ctx context.Context, d device, s state, version string) (candid
 // RunFull is only entered by the fixed owner systemd transaction. Neither the
 // package nor its caller supplies filesystem destinations or service commands.
 func RunFull(ctx context.Context, version string, legacy bool) error {
-	if os.Geteuid() != 0 || !stableTag.MatchString("v"+version) || !otapolicy.FirmwareMatches() || !ownerUnitsOnOverlay() {
+	if os.Geteuid() != 0 || !stableTag.MatchString("v"+version) || !ownerUnitsOnOverlay() {
 		return errors.New("対象のNP1用更新サービスではありません")
 	}
 	d := device{base: baseDir}
@@ -164,7 +166,7 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 		return errors.New("既存の更新を先に復旧してください")
 	}
 	if _, err := os.Lstat(d.file(fullMarker)); err == nil {
-		return d.restoreFull(ctx, unitDir, true)
+		return d.resumeFull(ctx)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -177,6 +179,11 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 		return err
 	}
 	m := item.meta
+	if _, err := os.Lstat(d.file(fullBootPlan)); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	oldBinary := d.binary()
 	if legacy {
 		oldBinary = d.file("previous.ncc")
@@ -191,7 +198,7 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 		!legacy && (versionCompare(version, s.Current) <= 0 || s.Highest != "" && versionCompare(version, s.Highest) < 0) {
 		return errors.New("導入済みの版は配備一式の更新に対応していません")
 	}
-	if hash, err := fileHash("/usr/local/bin/DriveRec", 128<<20); err != nil || hash != m.DriveRec {
+	if !fullFirmwareMatches(m) {
 		return errors.New("純正録画バイナリの構成が一致しません")
 	}
 	if m.Full.retainsDetector() && !fileMatches(filepath.Join(d.base, retainedDetector), m.Full.Detector, maxPlate) {
@@ -456,9 +463,13 @@ func (d device) fullOwner() (string, bool, error) {
 	return uid, true, nil
 }
 
-func (d device) saveFullBackup(ctx context.Context, m manifest, sourceBinary, units string) (fullTransaction, error) {
-	txn := fullTransaction{Version: m.Version, Candidate: m.BinarySHA}
-	for _, unit := range fullUnits {
+func fullActiveUnits(ctx context.Context, packageFiles []fullFile) ([]string, error) {
+	var active []string
+	for _, file := range packageFiles {
+		unit, ok := strings.CutPrefix(file.Path, "systemd/")
+		if !ok {
+			continue
+		}
 		// The already-running recovery unit keeps its role during the live
 		// transaction. Its on-disk program and unit are still replaced.
 		if unit == "np1-control-update-recover.service" {
@@ -466,14 +477,25 @@ func (d device) saveFullBackup(ctx context.Context, m manifest, sourceBinary, un
 		}
 		out, err := command(ctx, "systemctl", "show", "--value", "-p", "ActiveState", unit)
 		if err != nil {
-			return txn, fmt.Errorf("cannot inspect %s: %w", unit, err)
+			return nil, fmt.Errorf("cannot inspect %s: %w", unit, err)
 		}
 		switch strings.TrimSpace(string(out)) {
 		case "active":
-			txn.Active = append(txn.Active, unit)
+			active = append(active, unit)
 		case "inactive":
 		default:
-			return txn, fmt.Errorf("owner unit is not ready: %s", unit)
+			return nil, fmt.Errorf("owner unit is not ready: %s", unit)
+		}
+	}
+	return active, nil
+}
+
+func (d device) saveFullBackup(m manifest, sourceBinary, units string, active []string) (fullTransaction, error) {
+	txn := fullTransaction{Version: m.Version, Candidate: m.BinarySHA, Active: active}
+	for _, file := range m.Full.Files {
+		if file.Path == "plate/plate-engine" {
+			txn.Engine = file.SHA
+			break
 		}
 	}
 	backup := d.file("full-backup")
@@ -536,41 +558,40 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 	if err != nil {
 		return err
 	}
-	defer os.Remove(d.file("candidate-full.zip"))
+	keepArchive := false
+	defer func() {
+		if !keepArchive {
+			_ = os.Remove(d.file("candidate-full.zip"))
+		}
+	}()
 	defer zipFile.Close()
-	entries, err := fullMembers(&zipFile.Reader, m.Full)
+	entries, image, err := verifyFullImage(ctx, zipFile, m, fullRun)
 	if err != nil {
 		return err
 	}
-	var image fullFile
-	for _, f := range m.Full.Files {
-		if f.Path == "bin/ncc" {
-			image = f
-			break
-		}
-	}
-	check := filepath.Join(fullRun, "candidate")
-	if err := installFullFile(fullDestination{check, 0700}, entries[image.Path], image, "", false); err != nil {
+	active, err := fullActiveUnits(ctx, m.Full.Files)
+	if err != nil {
 		return err
 	}
-	if version, err := binaryVersion(ctx, check); err != nil || version != m.Version {
-		return errors.New("配備一式とバイナリの版が一致しません")
-	}
-	if _, err := command(ctx, check, "--mode", "self-test"); err != nil {
-		return errors.New("候補バイナリの自己診断に失敗しました")
-	}
-	if contract, err := command(ctx, check, "--mode", "update-recorder-contract"); err != nil || !strings.HasPrefix(string(contract), m.Hook+" "+m.Injector+" ") {
-		return errors.New("配備一式の録画連携が一致しません")
+	if d.recorderNeedsBoot(m) {
+		if sourceBinary != d.binary() {
+			return errors.New("互換更新の途中では録画連携を変更できません")
+		}
+		if err := d.queueFullForBoot(item, active); err != nil {
+			return err
+		}
+		keepArchive = true
+		return nil
 	}
 	uid, owner, err := d.fullOwner()
 	if err != nil {
 		return err
 	}
-	before, err := command(ctx, "systemctl", append([]string{"show", "-p", "MainPID", "-p", "ActiveState", "-p", "SubState", "-p", "Id"}, stockUnits...)...)
+	before, err := fullStockState(ctx)
 	if err != nil {
 		return err
 	}
-	txn, err := d.saveFullBackup(ctx, m, sourceBinary, unitDir)
+	txn, err := d.saveFullBackup(m, sourceBinary, unitDir, active)
 	if err != nil {
 		return err
 	}
@@ -586,7 +607,61 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 	return d.clearFull()
 }
 
+func verifyFullImage(ctx context.Context, zipFile *zip.ReadCloser, m manifest, work string) (map[string]*zip.File, fullFile, error) {
+	entries, err := fullMembers(&zipFile.Reader, m.Full)
+	if err != nil {
+		return nil, fullFile{}, err
+	}
+	var image fullFile
+	for _, f := range m.Full.Files {
+		if f.Path == "bin/ncc" {
+			image = f
+			break
+		}
+	}
+	check := filepath.Join(work, "candidate")
+	if err := installFullFile(fullDestination{check, 0755}, entries[image.Path], image, "", false); err != nil {
+		return nil, fullFile{}, err
+	}
+	if version, err := binaryVersion(ctx, check); err != nil || version != m.Version {
+		return nil, fullFile{}, errors.New("配備一式とバイナリの版が一致しません")
+	}
+	if _, err := command(ctx, check, "--mode", "self-test"); err != nil {
+		return nil, fullFile{}, errors.New("候補バイナリの自己診断に失敗しました")
+	}
+	if contract, err := command(ctx, check, "--mode", "update-recorder-contract"); err != nil || !strings.HasPrefix(string(contract), m.Hook+" "+m.Injector+" ") {
+		return nil, fullFile{}, errors.New("配備一式の録画連携が一致しません")
+	}
+	return entries, image, nil
+}
+
 func (d device) switchFull(ctx context.Context, m manifest, files map[string]*zip.File, image fullFile, txn fullTransaction, uid string, owner bool, before []byte, s state) error {
+	if err := fullSystemctl(ctx, append([]string{"stop"}, txn.Active...)...); err != nil {
+		return err
+	}
+	if err := d.installFull(ctx, m, files, image, &txn, uid, owner, filepath.Join(fullRun, "candidate")); err != nil {
+		return err
+	}
+	workers := slices.DeleteFunc(slices.Clone(txn.Active), func(unit string) bool { return unit == "np1-control-update.service" })
+	if err := fullSystemctl(ctx, append([]string{"start"}, workers...)...); err != nil {
+		return err
+	}
+	if err := d.verifyFull(ctx, txn, before); err != nil {
+		return err
+	}
+	if err := d.finishFull(txn, s); err != nil {
+		return err
+	}
+	if err := fullSystemctl(ctx, "start", "np1-control-update.service"); err != nil {
+		return err
+	}
+	if !fileMatches("/run/np1-control-update/ncc-updater", m.BinarySHA, maxBinary) {
+		return errors.New("稼働中の更新サービスが配備一式と一致しません")
+	}
+	return nil
+}
+
+func (d device) installFull(ctx context.Context, m manifest, files map[string]*zip.File, image fullFile, txn *fullTransaction, uid string, owner bool, candidate string) error {
 	// Replace the recovery executable first. The pre-existing recovery unit
 	// can now restore the full transaction before owner services start.
 	updater := filepath.Join(d.base, "bin/ncc-updater")
@@ -604,7 +679,7 @@ func (d device) switchFull(ctx context.Context, m manifest, files map[string]*zi
 			break
 		}
 	}
-	if err := fullSystemctl(ctx, append([]string{"stop"}, txn.Active...)...); err != nil {
+	if err := d.applyTransition(ctx, candidate, m.Full.Transition, txn); err != nil {
 		return err
 	}
 	for _, file := range m.Full.Files {
@@ -620,66 +695,62 @@ func (d device) switchFull(ctx context.Context, m manifest, files map[string]*zi
 			}
 		}
 	}
-	if err := fullSystemctl(ctx, "daemon-reload"); err != nil {
-		return err
+	return fullSystemctl(ctx, "daemon-reload")
+}
+
+func fullStockState(ctx context.Context) ([]byte, error) {
+	for _, unit := range stockUnits {
+		if err := fullSystemctl(ctx, "is-active", "--quiet", unit); err != nil {
+			return nil, err
+		}
 	}
-	workers := slices.DeleteFunc(slices.Clone(txn.Active), func(unit string) bool { return unit == "np1-control-update.service" })
-	if err := fullSystemctl(ctx, append([]string{"start"}, workers...)...); err != nil {
-		return err
-	}
+	return command(ctx, "systemctl", append([]string{"show", "-p", "MainPID", "-p", "ActiveState", "-p", "SubState", "-p", "Id"}, stockUnits...)...)
+}
+
+func (d device) verifyFull(ctx context.Context, txn fullTransaction, before []byte) error {
 	if slices.Contains(txn.Active, plateUnit) {
-		for _, file := range m.Full.Files {
-			if file.Path == "plate/plate-engine" {
-				if err := verifyPlate(ctx, m.BinarySHA, file.SHA); err != nil {
-					return err
-				}
-				break
-			}
+		if err := verifyPlate(ctx, txn.Candidate, txn.Engine); err != nil {
+			return err
 		}
 	}
 	if out, err := command(ctx, "/bin/sh", "-c", `cd "$1" && exec /bin/sh ./verify.sh`, "full-update-verify", d.file(".")); err != nil {
 		return fmt.Errorf("owner verification: %w: %s", err, out)
 	}
 	for _, running := range []string{"/run/np1-control/ncc", "/run/np1-control-ota-guard/ncc"} {
-		if !fileMatches(running, m.BinarySHA, maxBinary) {
+		if !fileMatches(running, txn.Candidate, maxBinary) {
 			return errors.New("稼働中のバイナリが配備一式と一致しません")
 		}
 	}
-	after, err := command(ctx, "systemctl", append([]string{"show", "-p", "MainPID", "-p", "ActiveState", "-p", "SubState", "-p", "Id"}, stockUnits...)...)
+	after, err := fullStockState(ctx)
 	if err != nil || !bytes.Equal(before, after) {
 		return errors.New("純正サービスの状態が更新前と一致しません")
-	}
-	s.Current, s.Highest, s.Result, s.Message = m.Version, m.Version, "updated", "配備一式の更新を適用しました"
-	s.Pending, s.Latest, s.Candidates, s.FailedSHA = nil, nil, nil, ""
-	s.NextCheck = time.Now().Add(checkInterval)
-	if err := durableJSON(d.file("state.json"), s); err != nil {
-		return err
-	}
-	if err := fullSystemctl(ctx, "start", "np1-control-update.service"); err != nil {
-		return err
-	}
-	if !fileMatches("/run/np1-control-update/ncc-updater", m.BinarySHA, maxBinary) {
-		return errors.New("稼働中の更新サービスが配備一式と一致しません")
 	}
 	return nil
 }
 
+func (d device) finishFull(txn fullTransaction, s state) error {
+	s.Current, s.Highest, s.Result, s.Message = txn.Version, txn.Version, "updated", "配備一式の更新を適用しました"
+	s.Pending, s.Latest, s.Candidates, s.FailedSHA = nil, nil, nil, ""
+	s.NextCheck = time.Now().Add(checkInterval)
+	return durableJSON(d.file("state.json"), s)
+}
+
 func (d device) fullRecoveryPath(units, name string) bool {
 	if filepath.Dir(name) == units {
-		return slices.Contains(fullUnits, filepath.Base(name))
+		return fullUnitName.MatchString(filepath.Base(name))
 	}
 	name, err := filepath.Rel(d.base, name)
 	if err != nil {
 		return false
 	}
 	if unit, ok := strings.CutPrefix(name, "units/"); ok {
-		return slices.Contains(fullUnits, unit)
+		return fullUnitName.MatchString(unit)
 	}
 	switch name {
-	case "bin/ncc-updater", "updates/verify.sh", "recorder-hook/libncc-driverec-hook.so", "vpn/tailscale", "vpn/tailscaled":
+	case "bin/ncc-updater", "updates/verify.sh", "updates/public.key", "recorder-hook/libncc-driverec-hook.so", "vpn/tailscale", "vpn/tailscaled":
 		return true
 	}
-	return fullPathAllowed(name)
+	return fullPathAllowed(name) || managedDataPath(name)
 }
 
 func (d device) clearFull() error {
@@ -690,6 +761,8 @@ func (d device) clearFull() error {
 		return err
 	}
 	_ = os.RemoveAll(d.file("full-backup"))
+	_ = os.Remove(d.file(fullBootPlan))
+	_ = os.Remove(d.file("candidate-full.zip"))
 	return nil
 }
 
@@ -706,9 +779,16 @@ func (d device) restoreFull(ctx context.Context, units string, restart bool) err
 		if !d.fullRecoveryPath(units, file.Path) || file.SHA != "" && !fileMatches(filepath.Join(backup, strconv.Itoa(i)), file.SHA, maxPlate) {
 			return errors.New("full update backup verification failed")
 		}
+		root := d.base
+		if filepath.Dir(file.Path) == units {
+			root = units
+		}
+		if err := safeParent(root, file.Path); err != nil {
+			return err
+		}
 	}
 	for _, unit := range txn.Active {
-		if !slices.Contains(fullUnits, unit) {
+		if !fullUnitName.MatchString(unit) || unit == "np1-control-update-recover.service" {
 			return errors.New("invalid owner unit in update recovery record")
 		}
 	}
@@ -734,6 +814,9 @@ func (d device) restoreFull(ctx context.Context, units string, restart bool) err
 		return err
 	}
 	s.FailedSHA, s.Result, s.Message = txn.Candidate, "recovered", "配備一式を更新前に戻しました"
+	if restart && txn.BootID != "" {
+		s.Message = "配備ファイルを更新前に戻しました。録画フックは次回起動時に旧版へ戻ります"
+	}
 	s.Pending = nil
 	if err := durableJSON(d.file("state.json"), s); err != nil {
 		return err
@@ -768,6 +851,17 @@ func (d device) restoreFull(ctx context.Context, units string, restart bool) err
 
 func restoreFullFile(backup string, index int, file fullBackup) error {
 	if file.SHA != "" {
+		if file.Owner != nil {
+			source, err := regularFile(filepath.Join(backup, strconv.Itoa(index)), migrationLimit)
+			if err != nil {
+				return err
+			}
+			defer source.Close()
+			return durableOwnedFile(file.Path, file.Mode.Perm(), *file.Owner, func(out io.Writer) error {
+				_, err := io.Copy(out, source)
+				return err
+			})
+		}
 		if st, err := os.Lstat(file.Path); err == nil && st.Mode().Perm() == file.Mode && fileMatches(file.Path, file.SHA, maxPlate) {
 			return nil
 		}

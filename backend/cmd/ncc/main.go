@@ -55,6 +55,9 @@ func main() {
 	updateWiFi := flag.Bool("update-wifi", true, "bind internal updater fetch to the NP1 Wi-Fi interface")
 	updateTarget := flag.String("update-target", "", "signed package version for the full updater")
 	updateLegacy := flag.Bool("update-legacy", false, "finish an update started by the 0.8.6 updater")
+	converter := flag.String("update-converter", "", "candidate data converter name")
+	dataFrom := flag.Int("update-data-from", -1, "source data revision")
+	dataTo := flag.Int("update-data-to", -1, "destination data revision")
 	flag.Parse()
 	if *numberShareManagedConfig == "" {
 		*numberShareManagedConfig = numbershare.ManagedConfigPath(*numberShareStateDir)
@@ -74,6 +77,14 @@ func main() {
 			log.Fatal("recorder artifact build contract is missing")
 		}
 		fmt.Println(identity)
+		return
+	case "update-convert-data":
+		if *dataFrom < 0 || *dataTo <= *dataFrom {
+			log.Fatal("invalid data conversion revisions")
+		}
+		if err := update.ConvertData(*converter, *dataFrom, *dataTo, os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
 		return
 	case "update-serve", "update-recover", "update-key-check", "update-fetch", "update-full":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

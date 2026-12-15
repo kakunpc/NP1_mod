@@ -38,6 +38,7 @@ exec 5>"$BASE/recovery/ncc-update.lock"
 flock -n 5 || exit 75
 test ! -e "$UPDATE/transaction.json" || { echo 'An interrupted update must be recovered first' >&2; exit 1; }
 test ! -e "$UPDATE/full-transaction.json" || { echo 'An interrupted full update must be recovered first' >&2; exit 1; }
+test ! -e "$UPDATE/full-next-boot.json" || { echo 'Cancel the queued full update first' >&2; exit 1; }
 if test "$upgrade" = 1; then
     test -f "$UPDATE/public.key" && test ! -L "$UPDATE/public.key"
     test -f "$UPDATE/repository" && test ! -L "$UPDATE/repository"

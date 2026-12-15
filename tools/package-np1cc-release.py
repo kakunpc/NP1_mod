@@ -153,9 +153,11 @@ def main() -> None:
     scopes.add_argument('--plate-from-ref', help='Git ref used to identify changed recognition models')
     scopes.add_argument('--full-update', action='store_true', help='Publish the signed full owner deployment payload')
     parser.add_argument('--include-detector', action='store_true', help='Include a detector cleared for redistribution in the full update')
+    parser.add_argument('--full-transition', type=Path, help='JSON with supported firmware profiles and versioned data migrations')
+    parser.add_argument('--next-signing-key', type=Path, help='Successor Ed25519 key used only to prove a key rotation')
     args = parser.parse_args()
-    if args.include_detector and not args.full_update:
-        parser.error('--include-detector requires --full-update')
+    if (args.include_detector or args.full_transition or args.next_signing_key) and not args.full_update:
+        parser.error('detector replacement and transitions require --full-update')
     if (args.update_only or args.plate_from_ref or args.full_update) and not args.from_binary:
         parser.error('an update requires at least one --from-binary')
     key = serialization.load_pem_private_key(args.key.read_bytes(), password=None)
@@ -217,6 +219,21 @@ def main() -> None:
         release_notices(args.out, version)
     if args.full_update:
         manifest['full'] = full_update(bundle, args.out, files, args.include_detector)
+        transition = json.loads(args.full_transition.read_bytes()) if args.full_transition else {}
+        if not isinstance(transition, dict) or transition.keys() - {'firmware', 'data'}:
+            parser.error('--full-transition only accepts firmware and data entries')
+        if args.next_signing_key:
+            next_key = serialization.load_pem_private_key(args.next_signing_key.read_bytes(), password=None)
+            if not isinstance(next_key, Ed25519PrivateKey):
+                parser.error('expected an Ed25519 successor signing key')
+            current_public = key.public_key().public_bytes_raw().hex()
+            next_public = next_key.public_key().public_bytes_raw().hex()
+            if current_public == next_public:
+                parser.error('the successor must differ from the current signing key')
+            message = f'np1cc-update-key-v1\0{version}\0{current_public}\0{next_public}'.encode('ascii')
+            transition['key'] = {'next': next_public, 'proof': next_key.sign(message).hex()}
+        if transition:
+            manifest['full']['transition'] = transition
         release_notices(args.out, version)
     signed(args.out, 'np1cc-update.json', manifest, key)
     print(f'NP1CC v{version} compatible update package created')

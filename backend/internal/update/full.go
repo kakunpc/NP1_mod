@@ -1,6 +1,8 @@
 package update
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path"
 	"regexp"
@@ -24,10 +26,20 @@ func FullUpdateProgress() string {
 }
 
 type fullManifest struct {
-	AssetSize int64      `json:"assetSize"`
-	AssetSHA  string     `json:"assetSha256"`
-	Detector  string     `json:"detectorSha256"`
-	Files     []fullFile `json:"files"`
+	AssetSize  int64           `json:"assetSize"`
+	AssetSHA   string          `json:"assetSha256"`
+	Detector   string          `json:"detectorSha256"`
+	Files      []fullFile      `json:"files"`
+	Transition *fullTransition `json:"transition,omitempty"`
+}
+
+// Keep the outer manifest readable by 0.8.6, but never silently skip a
+// required part of the signed full-update contract.
+func (p *fullManifest) UnmarshalJSON(raw []byte) error {
+	type fields fullManifest
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode((*fields)(p))
 }
 
 type fullFile struct {
@@ -48,6 +60,7 @@ var fullUnits = []string{
 var managedName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var nativeFile = regexp.MustCompile(`^experimental/(?:ncc-[a-z0-9-]+|libncc-driverec-hook\.so)$`)
 var runtimeTool = regexp.MustCompile(`^tools/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.(?:sh|py|pub)$`)
+var fullUnitName = regexp.MustCompile(`^np1-control(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.(?:service|path|timer|socket)$`)
 
 func fullPathAllowed(name string) bool {
 	switch name {
@@ -57,7 +70,7 @@ func fullPathAllowed(name string) bool {
 		return false
 	}
 	if source, ok := strings.CutPrefix(name, "systemd/"); ok {
-		return slices.Contains(fullUnits, source)
+		return len(source) <= 128 && fullUnitName.MatchString(source)
 	}
 	if source, ok := strings.CutPrefix(name, "plate/licenses/"); ok {
 		return managedName.MatchString(source)
@@ -98,7 +111,7 @@ func validFullManifest(m manifest) bool {
 			return false
 		}
 	}
-	return true
+	return validFullTransition(p.Transition)
 }
 
 func (p *fullManifest) retainsDetector() bool {

@@ -537,15 +537,22 @@ func (d device) recover(ctx context.Context, restart bool) error {
 
 func Recover(ctx context.Context) error {
 	d := device{base: baseDir}
-	if _, err := os.Lstat(d.file(fullMarker)); err == nil {
-		lock, err := d.lock()
-		if err != nil {
+	for _, marker := range []string{fullMarker, fullBootPlan} {
+		if _, err := os.Lstat(d.file(marker)); err == nil {
+			lock, err := d.lock()
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			plateLock, err := d.lockFile(".plate-engine-update.lock")
+			if err != nil {
+				return err
+			}
+			defer plateLock.Close()
+			return d.recoverFullOnBoot(ctx)
+		} else if !os.IsNotExist(err) {
 			return err
 		}
-		defer lock.Close()
-		return d.restoreFull(ctx, unitDir, false)
-	} else if !os.IsNotExist(err) {
-		return err
 	}
 	return d.recover(ctx, false)
 }
