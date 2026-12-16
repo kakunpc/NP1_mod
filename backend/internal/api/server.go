@@ -135,7 +135,11 @@ func fail(w http.ResponseWriter, status int, code, reason string) {
 	jsonOut(w, status, map[string]any{"status": "error", "code": code, "reason": reason})
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	return decodeLimit(w, r, v, 16*1024)
+}
+
+func decodeLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if e := d.Decode(v); e != nil {
