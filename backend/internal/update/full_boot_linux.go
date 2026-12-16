@@ -15,6 +15,7 @@ import (
 const fullBootPlan = "full-next-boot.json"
 
 type fullBootQueue struct {
+	Delta     bool
 	Boot      string   `json:"boot"`
 	Version   string   `json:"version"`
 	Raw       []byte   `json:"manifest"`
@@ -40,7 +41,7 @@ func (d device) queueFullForBoot(item candidate, active []string) error {
 	if err != nil {
 		return err
 	}
-	return durableJSON(d.file(fullBootPlan), fullBootQueue{Boot: boot, Version: item.Version, Raw: item.raw, Signature: item.sig, Active: active})
+	return durableJSON(d.file(fullBootPlan), fullBootQueue{Delta: item.meta.Full != nil && item.meta.Full.usingDelta, Boot: boot, Version: item.Version, Raw: item.raw, Signature: item.sig, Active: active})
 }
 
 func validBootUnits(active []string) bool {
@@ -85,6 +86,13 @@ func (d device) bootFull(ctx context.Context) error {
 		m.Full.retainsDetector() && !fileMatches(filepath.Join(d.base, retainedDetector), m.Full.Detector, maxPlate) {
 		return errors.New("起動時の更新元構成が変わりました")
 	}
+	if plan.Delta {
+		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName})
+		if !c.meta.Full.usingDelta {
+			return errors.New("起動時に差分更新の再利用元が変わりました")
+		}
+		m = c.meta
+	}
 	archive := d.file("candidate-full.zip")
 	if !fileMatches(archive, m.Full.AssetSHA, m.Full.AssetSize) {
 		return errors.New("起動時の配備一式のハッシュが一致しません")
@@ -102,7 +110,7 @@ func (d device) bootFull(ctx context.Context) error {
 	}
 	defer z.Close()
 	const work = "/run/np1-control-update-recover"
-	entries, image, err := verifyFullImage(ctx, &z.Reader, m, work)
+	entries, image, err := d.verifyFullImage(ctx, &z.Reader, m, work)
 	if err != nil {
 		return err
 	}

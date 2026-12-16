@@ -97,7 +97,7 @@ func TestSDArchiveStaysOnCardAndVerifiesContents(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("unchanged"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := openSDArchive(dir, 10); err == nil {
+	if f, err := openSDDirectory(dir); err == nil {
 		f.Close()
 		t.Fatal("ordinary directory was treated as an SD mount")
 	}
@@ -124,7 +124,7 @@ func TestSDArchiveStaysOnCardAndVerifiesContents(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var tmp *os.File
 			if mode != "internal" {
-				f, err := temporaryArchive(int(root.Fd()))
+				f, err := d.partial(root, true, item.meta.Full, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -141,7 +141,13 @@ func TestSDArchiveStaysOnCardAndVerifiesContents(t *testing.T) {
 				_, err := out.Write(payload)
 				return err
 			}
-			z, err := d.fetchFullArchive(context.Background(), item, true, tmp, fetch)
+			var z *fullArchive
+			var err error
+			if tmp != nil {
+				z, err = d.fetchFullArchive(context.Background(), item, true, root, tmp, true, fetch)
+			} else {
+				z, err = testInternalArchive(t, d, item, fetch)
+			}
 			if mode == "corrupt" || mode == "interrupted" {
 				if err == nil {
 					t.Fatal("invalid download accepted")
@@ -263,7 +269,7 @@ func TestFullArchiveTransferDeadline(t *testing.T) {
 					_, err := out.Write(data[tc.minutes:])
 					return err
 				}
-				got, err := d.fetchFullArchive(context.Background(), item, false, nil, fetch)
+				got, err := testInternalArchive(t, d, item, fetch)
 				if tc.kind == "" {
 					if err != nil {
 						t.Fatal(err)

@@ -1,0 +1,85 @@
+package update
+
+import (
+	"archive/zip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestNewHandoff(t *testing.T) {
+	key, err := loadPublicKey(os.Getenv("CHECK_KEY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) []byte {
+		b, e := os.ReadFile(filepath.Join(os.Getenv("CHECK_RELEASE"), name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	m, e := verifyManifest(read(manifestName), read(sigName), key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if m.Version != handoffVersion || m.Full == nil || m.Full.Delta == nil {
+		t.Fatal("missing handoff payload")
+	}
+	if !fileMatches(filepath.Join(os.Getenv("CHECK_RELEASE"), fullName), m.Full.AssetSHA, m.Full.AssetSize) {
+		t.Fatal("invalid full fallback")
+	}
+	for _, old := range filepath.SplitList(os.Getenv("CHECK_BASES")) {
+		d := newTestDevice(t)
+		for _, i := range m.Full.Delta.Reuse {
+			spec := m.Full.Files[i]
+			src := filepath.Join(old, "artifacts/ncc", spec.Path)
+			if spec.Path == "bin/ncc" {
+				src = "../../../artifacts/ncc/bin/ncc"
+			}
+			dest := d.fullDestinations(spec.Path, unitDir)[0]
+			if err := os.MkdirAll(filepath.Dir(dest.path), 0700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := copyPlateFile(src, dest.path, dest.mode); err != nil {
+				t.Fatal(err)
+			}
+
+		}
+		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName, fullURL: fullName})
+		if !fileMatches(filepath.Join(os.Getenv("CHECK_RELEASE"), deltaName), c.meta.Full.AssetSHA, c.meta.Full.AssetSize) {
+			t.Fatal("delta digest")
+		}
+		if !c.meta.Full.usingDelta {
+			t.Fatal("expected delta was not selected")
+		}
+		z, e := zip.OpenReader(os.Getenv("CHECK_RELEASE") + "/" + deltaName)
+		if e != nil {
+			t.Fatal(e)
+		}
+		files, err := d.verifyArchive(&z.Reader, c.meta.Full, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range m.Full.Files {
+			if strings.HasPrefix(spec.Path, "systemd/") {
+				if files[spec.Path] == nil {
+					t.Fatal("missing unit")
+				}
+				continue
+			}
+			for _, dest := range d.fullDestinations(spec.Path, unitDir) {
+				if err := os.MkdirAll(filepath.Dir(dest.path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.installMember(dest, files[spec.Path], spec, "", false); err != nil || !matchesDestination(dest, spec) {
+					t.Fatal(spec.Path, err)
+				}
+			}
+		}
+		z.Close()
+		t.Log("delta members", len(files), "target files", len(m.Full.Files))
+	}
+}

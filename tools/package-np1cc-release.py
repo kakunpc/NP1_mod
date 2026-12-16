@@ -90,6 +90,39 @@ def full_update(bundle: Path, output: Path, staged: list[tuple[PurePosixPath, Pa
             'detectorSha256': sha((bundle / 'plate/models/detector.tflite').read_bytes())}
 
 
+def delta_update(bundle: Path, output: Path, full: dict, bases: list[Path], handoff: bool) -> dict | None:
+    """Keep a full fallback. Only omit payloads which every supplied base can reuse."""
+    reuse = []
+    for i, spec in enumerate(full['files']):
+        name = spec['path']
+        if name.startswith('systemd/') or name == 'plate/models/model-manifest.json':
+            continue
+        if name == 'bin/ncc':
+            if handoff:  # The legacy installer has already installed this signed binary.
+                reuse.append(i)
+            continue
+        if not bases:
+            continue
+        paths = [old.parent.parent / name for old in bases]
+        if all(p.is_file() and p.stat().st_size == spec['size'] and sha(p.read_bytes()) == spec['sha256'] for p in paths):
+            reuse.append(i)
+    if not reuse:
+        return None
+    archive = output / 'np1cc-update-delta.zip'
+    with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for i, spec in enumerate(full['files']):
+            if i not in reuse:
+                data = (bundle / spec['path']).read_bytes()
+                if sha(data) != spec['sha256']:
+                    raise ValueError('Staged file changed while packaging the delta')
+                z.writestr(spec['path'], data)
+    size = archive.stat().st_size
+    if size >= full['assetSize']:
+        archive.unlink()
+        return None
+    return {'assetSize': size, 'assetSha256': sha(archive.read_bytes()), 'reuse': reuse}
+
+
 def updater_upgrade(bundle: Path, output: Path, version: str, key: Ed25519PrivateKey) -> None:
     paths = ('bin/ncc', 'systemd/np1-control-update.service', 'systemd/np1-control-update-recover.service',
              'tools/run.sh', 'tools/update-install.sh', 'tools/verify.sh', 'tools/postboot.py')
@@ -165,12 +198,12 @@ def main() -> None:
         parser.error('expected an Ed25519 signing key')
     version = json.loads((ROOT / 'frontend/package.json').read_bytes())['version']
     source = (ROOT / 'backend/internal/update/release.go').read_text(encoding='utf8')
-    # 0.8.7 through 0.9.0 cannot start full updates on some NP1 builds.
-    # Stage the signed executable first, then let its broker finish the same
-    # signed deployment. Never use this two-stage path for later releases.
-    bridge = version == '0.9.1'
+    # Old clients must first install a small signed executable. They ignore the
+    # companion field, which only the matching new broker may interpret.
+    handoff = version == '0.9.3'
+    bridge = version == '0.9.1' or handoff
     if bridge and args.from_binary and (not args.full_update or args.full_transition or args.next_signing_key):
-        parser.error('0.9.1 requires --full-update without transitions')
+        parser.error(f'{version} requires --full-update without transitions')
     if not re.fullmatch(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', version) or not re.search(rf'\bVersion\s*=\s*"{re.escape(version)}"', source):
         parser.error('frontend and backend release versions differ')
     bundle = ROOT / 'artifacts/ncc'
@@ -240,8 +273,16 @@ def main() -> None:
             transition['key'] = {'next': next_public, 'proof': next_key.sign(message).hex()}
         if transition:
             manifest['full']['transition'] = transition
+        if handoff or not bridge:
+            delta = delta_update(bundle, args.out, manifest['full'], args.from_binary, handoff)
+            if delta:
+                manifest['full']['delta'] = delta
+            if handoff and (not delta or delta['assetSize'] > 32 << 20):
+                parser.error('0.9.3 requires a small signed companion delta and complete base bundles')
         if bridge:
-            manifest['bridgeFull'] = manifest.pop('full')
+            manifest['handoffFull' if handoff else 'bridgeFull'] = manifest.pop('full')
+        if len(json.dumps(manifest, indent=2, sort_keys=True).encode() + b'\n') > 64 << 10:
+            parser.error('signed manifest exceeds the updater metadata limit')
         release_notices(args.out, version)
     signed(args.out, 'np1cc-update.json', manifest, key)
     print(f'NP1CC v{version} compatible update package created')

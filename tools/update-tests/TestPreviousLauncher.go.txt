@@ -1,0 +1,58 @@
+package update
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestPreviousLauncher(t *testing.T) {
+	d := device{base: t.TempDir()}
+	if err := os.Mkdir(d.file("."), 0700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := loadPublicKey(os.Getenv("CHECK_KEY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := "owner/example"
+	r := githubRelease{Tag: "v0.9.3"}
+	for _, s := range []string{manifestName, sigName, assetName, fullName, "np1cc-update-delta.zip"} {
+		r.Assets = append(r.Assets, releaseAsset{Name: s, URL: "https://github.com/" + repo + "/releases/download/" + r.Tag + "/" + s})
+	}
+	fetch := func(ctx context.Context, wifi bool, url string, limit int64, w io.Writer) error {
+		if !wifi || strings.HasSuffix(url, ".zip") {
+			t.Fatal("old client attempted zip")
+		}
+		p := filepath.Join(os.Getenv("CHECK_RELEASE"), filepath.Base(url))
+		f, e := os.Open(p)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		n, e := io.Copy(w, f)
+		if n > limit {
+			t.Fatal("byte limit")
+		}
+		return e
+	}
+	c, e := releaseCandidate(context.Background(), fetch, key, repo, true, r)
+	if e != nil || c.Reason != "" || c.meta.Full != nil || c.meta.Plate != nil || c.Version != "0.9.3" {
+		t.Fatal(e, c.Reason)
+	}
+	old, err := fileHash("../../../artifacts/ncc/bin/ncc", maxBinary)
+	if err != nil || !slices.Contains(c.meta.From, old) {
+		t.Fatal(err)
+	}
+	if err = d.stage(context.Background(), fetch, true, c); err != nil {
+		t.Fatal(err)
+	}
+	if !fileMatches(d.file("candidate.ncc"), c.meta.BinarySHA, maxBinary) {
+		t.Fatal("staged bytes")
+	}
+	t.Log(Version, c.Version, c.Size)
+}

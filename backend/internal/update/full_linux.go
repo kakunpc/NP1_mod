@@ -82,7 +82,7 @@ func startFullUnit(ctx context.Context, version string, legacy bool, run func(co
 // The old updater calls the stock binary-only path. Once that transaction is
 // complete, the new broker can ask systemd to run the signed companion update.
 func StartLegacyBridge(ctx context.Context) {
-	if Version != bridgeVersion || os.Geteuid() != 0 {
+	if Version != bridgeVersion && Version != handoffVersion || os.Geteuid() != 0 {
 		return
 	}
 	d := device{base: baseDir}
@@ -113,7 +113,7 @@ func StartLegacyBridge(ctx context.Context) {
 		var current state
 		// The legacy updater records success after releasing its device lock.
 		// Wait for that record instead of changing files during its verification.
-		if err := readJSON(d.file("state.json"), &current); err != nil || current.Current != Version {
+		if err := readJSON(d.file("state.json"), &current); err != nil || !d.handoffReady(current, Version) {
 			timer.Reset(5 * time.Second)
 			continue
 		}
@@ -137,6 +137,20 @@ func StartLegacyBridge(ctx context.Context) {
 		cancel()
 		timer.Reset(retryInterval)
 	}
+}
+
+// If power failed between the legacy commit and saving state.json, the
+// signed new broker may be running with stale version metadata. The worker
+// still takes the update lock and verifies both executable hashes.
+func (d device) handoffReady(s state, version string) bool {
+	if s.Current == version {
+		return true
+	}
+	if version != handoffVersion || !stableTag.MatchString("v"+s.Current) || versionCompare(s.Current, version) >= 0 || s.Highest != "" && versionCompare(s.Highest, version) > 0 {
+		return false
+	}
+	_, err := os.Lstat(d.file("transaction.json"))
+	return os.IsNotExist(err)
 }
 
 func fullRelease(ctx context.Context, d device, s state, version string) (candidate, error) {
@@ -204,6 +218,7 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	}
 	item, err := fullRelease(ctx, d, s, version)
 	if err != nil {
+		recordSpaceFailure(spaceFailurePath, version, legacy, &spaceFailure{Kind: "metadata"})
 		return err
 	}
 	m := item.meta
@@ -215,7 +230,12 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	oldBinary := d.binary()
 	if legacy {
 		oldBinary = d.file("previous.ncc")
-		if version != bridgeVersion || !fileMatches(d.binary(), m.BinarySHA, maxBinary) || s.Current != m.Version {
+		// 0.9.1 and 0.9.2 prune previous.ncc after a binary-only update.
+		// Their unchanged updater is a second copy of the signed source image.
+		if version == handoffVersion {
+			oldBinary = d.handoffSource()
+		}
+		if version != Version || version != bridgeVersion && version != handoffVersion || !fileMatches(d.binary(), m.BinarySHA, maxBinary) || !d.handoffReady(s, m.Version) {
 			return errors.New("旧更新処理が選んだバイナリと配備一式が一致しません")
 		}
 		if fileMatches(filepath.Join(d.base, "bin/ncc-updater"), m.BinarySHA, maxBinary) {
@@ -237,7 +257,12 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	}
 	err = d.applyFull(ctx, item, s, oldBinary)
 	if err != nil {
-		recordSpaceFailure(spaceFailurePath, version, legacy, err)
+		var known *spaceFailure
+		if !errors.As(err, &known) && !errors.Is(err, unix.ENOSPC) {
+			recordSpaceFailure(spaceFailurePath, version, legacy, &spaceFailure{Kind: "apply"})
+		} else {
+			recordSpaceFailure(spaceFailurePath, version, legacy, err)
+		}
 	}
 	return err
 }
@@ -261,7 +286,15 @@ func fullMembers(zipFile *zip.Reader, m *fullManifest) (map[string]*zip.File, er
 }
 
 func verifyMembers(zipFile *zip.Reader, m *fullManifest, t *tracker) (map[string]*zip.File, error) {
-	if len(zipFile.File) != len(m.Files) {
+	return (device{}).verifyArchive(zipFile, m, t)
+}
+
+func (d device) verifyArchive(zipFile *zip.Reader, m *fullManifest, t *tracker) (map[string]*zip.File, error) {
+	count := len(m.Files)
+	if m.usingDelta && m.Delta != nil {
+		count -= len(m.Delta.Reuse)
+	}
+	if len(zipFile.File) != count {
 		return nil, errors.New("配備一式のファイル数が一致しません")
 	}
 	entries := make(map[string]*zip.File, len(zipFile.File))
@@ -276,8 +309,16 @@ func verifyMembers(zipFile *zip.Reader, m *fullManifest, t *tracker) (map[string
 		total += f.Size
 	}
 	t.begin("verifying", "bytes", total, "")
-	for _, f := range m.Files {
+	for i, f := range m.Files {
 		entry := entries[f.Path]
+		if m.retained(i) {
+			if entry != nil || !d.canReuse(f) {
+				return nil, errors.New("差分更新の再利用ファイルが一致しません")
+			}
+			verified += f.Size
+			t.count(verified)
+			continue
+		}
 		if entry == nil || entry.UncompressedSize64 != uint64(f.Size) {
 			return nil, errors.New("配備一式の展開サイズが一致しません")
 		}
@@ -510,6 +551,22 @@ func fullActiveUnits(ctx context.Context, packageFiles []fullFile) ([]string, er
 }
 
 func (d device) saveFullBackup(m manifest, sourceBinary, units string, active []string) (fullTransaction, error) {
+	var previous string
+	if sourceBinary == d.handoffSource() {
+		runtime := "/run/np1-control-update/ncc-updater"
+		old, err := fileHash(sourceBinary, maxBinary)
+		if err != nil || !slices.Contains(m.From, old) || !fileMatches(runtime, old, maxBinary) {
+			return fullTransaction{}, errors.New("移行元の更新サービスが一致しません")
+		}
+		previous, err = binaryVersion(context.Background(), runtime)
+		if err != nil || versionCompare(previous, m.Version) >= 0 {
+			return fullTransaction{}, errors.New("移行前の更新サービスを確認できません")
+		}
+	}
+	return d.saveBackupForVersion(m, sourceBinary, units, active, previous)
+}
+
+func (d device) saveBackupForVersion(m manifest, sourceBinary, units string, active []string, previous string) (fullTransaction, error) {
 	txn := fullTransaction{Version: m.Version, Candidate: m.BinarySHA, Active: active}
 	for _, file := range m.Full.Files {
 		if file.Path == "plate/plate-engine" {
@@ -565,6 +622,19 @@ func (d device) saveFullBackup(m manifest, sourceBinary, units string, active []
 	if err := copyPlateFile(d.file("state.json"), filepath.Join(backup, "state.json"), 0600); err != nil {
 		return txn, err
 	}
+	if sourceBinary == d.handoffSource() {
+		// The legacy installer already recorded the new version. Restore
+		// metadata for the actual previous executable on an interrupted switch.
+		var saved state
+		if err := readJSON(filepath.Join(backup, "state.json"), &saved); err != nil {
+			return txn, err
+		}
+		saved.Current, saved.Highest = previous, previous
+		saved.Latest, saved.Candidates, saved.Pending = nil, nil, nil
+		if err := durableJSON(filepath.Join(backup, "state.json"), saved); err != nil {
+			return txn, err
+		}
+	}
 	if err := syncDir(backup); err != nil {
 		return txn, err
 	}
@@ -581,6 +651,8 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 			t.applySeconds = 90
 		}
 	}
+	item = d.selectArchive(item)
+	m = item.meta
 	zipFile, err := d.downloadFull(ctx, item, !s.Settings.Allow4G)
 	if err != nil {
 		return err
@@ -595,7 +667,7 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 		}
 	}()
 	defer zipFile.Close()
-	entries, image, err := verifyFullImage(ctx, zipFile.Reader, m, fullRun)
+	entries, image, err := d.verifyFullImage(ctx, zipFile.Reader, m, fullRun)
 	if err != nil {
 		log.Printf("verifying full archive: %v", err)
 		return archiveFailure(err, zipFile.onSD)
@@ -644,8 +716,8 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 	return d.commitFull()
 }
 
-func verifyFullImage(ctx context.Context, zipFile *zip.Reader, m manifest, work string) (map[string]*zip.File, fullFile, error) {
-	entries, err := verifyMembers(zipFile, m.Full, job(ctx))
+func (d device) verifyFullImage(ctx context.Context, zipFile *zip.Reader, m manifest, work string) (map[string]*zip.File, fullFile, error) {
+	entries, err := d.verifyArchive(zipFile, m.Full, job(ctx))
 	if err != nil {
 		return nil, fullFile{}, err
 	}
@@ -658,7 +730,7 @@ func verifyFullImage(ctx context.Context, zipFile *zip.Reader, m manifest, work 
 		}
 	}
 	check := filepath.Join(work, "candidate")
-	if err := installFullFile(fullDestination{check, 0755}, entries[image.Path], image, "", false); err != nil {
+	if err := d.installMember(fullDestination{check, 0755}, entries[image.Path], image, "", false); err != nil {
 		return nil, fullFile{}, err
 	}
 	if version, err := binaryVersion(ctx, check); err != nil || version != m.Version {
@@ -714,7 +786,7 @@ func (d device) installFull(ctx context.Context, m manifest, files map[string]*z
 	// Replace the recovery executable first. The pre-existing recovery unit
 	// can now restore the full transaction before owner services start.
 	updater := filepath.Join(d.base, "bin/ncc-updater")
-	if err := installFullFile(fullDestination{updater, 0755}, files[image.Path], image, uid, owner); err != nil {
+	if err := d.installMember(fullDestination{updater, 0755}, files[image.Path], image, uid, owner); err != nil {
 		return err
 	}
 	recoverUnit := "systemd/np1-control-update-recover.service"
@@ -741,7 +813,7 @@ func (d device) installFull(ctx context.Context, m manifest, files map[string]*z
 			if dest.path == updater {
 				continue
 			}
-			if err := installFullFile(dest, files[file.Path], file, uid, owner); err != nil {
+			if err := d.installMember(dest, files[file.Path], file, uid, owner); err != nil {
 				return err
 			}
 		}
@@ -784,6 +856,7 @@ func (d device) verifyFull(ctx context.Context, txn fullTransaction, before []by
 func (d device) finishFull(txn fullTransaction, s state) error {
 	s.Current, s.Highest, s.Result, s.Message = txn.Version, txn.Version, "updated", "配備一式の更新を適用しました"
 	s.Pending, s.Latest, s.Candidates, s.FailedSHA = nil, nil, nil, ""
+	s.ApplyBoot = ""
 	s.NextCheck = time.Now().Add(checkInterval)
 	return durableJSON(d.file("state.json"), s)
 }
@@ -878,6 +951,7 @@ func (d device) restoreFull(ctx context.Context, units string, restart bool) err
 		return err
 	}
 	s.FailedSHA, s.Result, s.Message = txn.Candidate, "recovered", "配備一式を更新前に戻しました"
+	s.ApplyBoot = ""
 	if restart && txn.BootID != "" {
 		s.Message = "配備ファイルを更新前に戻しました。録画フックは次回起動時に旧版へ戻ります"
 	}
@@ -893,9 +967,6 @@ func (d device) restoreFull(ctx context.Context, units string, restart bool) err
 			return err
 		}
 	}
-	if err := d.clearFull(); err != nil {
-		return err
-	}
 	if oldUpdater != "" {
 		if err := os.Rename(oldUpdater, txn.Files[updaterIndex].Path); err != nil {
 			return err
@@ -903,6 +974,11 @@ func (d device) restoreFull(ctx context.Context, units string, restart bool) err
 		if err := syncDir(filepath.Dir(oldUpdater)); err != nil {
 			return err
 		}
+	}
+	// The rollback marker must survive power loss until the updater itself
+	// has been restored and synced, just like the other destinations.
+	if err := d.clearFull(); err != nil {
+		return err
 	}
 	if err := fullSystemctl(ctx, "daemon-reload"); err != nil {
 		return err
