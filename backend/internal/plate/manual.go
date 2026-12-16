@@ -197,7 +197,7 @@ type EditResult struct {
 // Persist the full membership in one rename before changing any source file.
 func (s *Store) Edit(targets []EditTarget, merge bool) (EditResult, error) {
 	var result EditResult
-	if len(targets) > 200 || merge && len(targets) < 2 || !merge && len(targets) != 1 {
+	if len(targets) == 0 || len(targets) > 200 || merge && len(targets) < 2 {
 		return result, ErrSelection
 	}
 	s.editMu.Lock()
@@ -252,6 +252,11 @@ func (s *Store) Edit(targets []EditTarget, merge bool) (EditResult, error) {
 		for _, r := range parts {
 			delete(s.open, r.ID)
 			affected[Day(r.FirstSeen)] = true
+			if r.Imported {
+				if err := os.Remove(s.archivePath(Day(r.FirstSeen), r.ID)); err != nil && !os.IsNotExist(err) {
+					result.Warning = "一覧から削除しましたが、取り込んだ詳細情報を消去できませんでした"
+				}
+			}
 		}
 		for day := range affected {
 			if err := s.purgeDeleted(day); err != nil {

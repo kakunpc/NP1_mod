@@ -25,10 +25,14 @@ type plateRecording struct {
 	EndSeconds   float64 `json:"endSeconds"`
 }
 type plateExportRow struct {
-	Record        plate.Record                  `json:"record"`
-	Sources       []plate.Record                `json:"sources,omitempty"`
-	Images        []string                      `json:"images"`
-	MissingImages []string                      `json:"missingImageIds,omitempty"`
+	Record        plate.Record   `json:"record"`
+	Sources       []plate.Record `json:"sources,omitempty"`
+	Images        []string       `json:"images"`
+	MissingImages []string       `json:"missingImageIds,omitempty"`
+	plateDetails
+}
+
+type plateDetails struct {
 	Track         []trips.TrackPoint            `json:"track"`
 	TrackPartial  bool                          `json:"trackPartial,omitempty"`
 	Recordings    []plateRecording              `json:"recordings"`
@@ -86,50 +90,34 @@ func (s *Server) exportCatalog(ctx context.Context) (adapters.RecordingCatalog, 
 	return result.Data, true
 }
 
-func exportImages(ctx context.Context, z *zip.Writer, store *plate.Store, records []plate.Record) (map[string]string, error) {
-	paths := map[string]string{}
-	for _, row := range records {
-		for _, source := range row.Sources() {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			id := source.ImageID
-			if _, seen := paths[id]; id == "" || seen {
-				continue
-			}
-			paths[id] = ""
-			path, err := store.ImagePath(id)
-			if err != nil {
-				continue
-			}
-			f, err := os.Open(path)
-			if err != nil {
-				continue
-			}
-			name := "images/" + id + ".jpg"
-			dst, err := z.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
-			if err == nil {
-				_, err = io.Copy(dst, f)
-			}
-			f.Close()
-			if err != nil {
-				return nil, err
-			}
-			paths[id] = name
-		}
-	}
-	return paths, nil
+type exportFields struct {
+	Images     bool `json:"images"`
+	Location   bool `json:"location"`
+	Track      bool `json:"track"`
+	Recordings bool `json:"recordings"`
+	Share      bool `json:"share"`
+	Matches    bool `json:"matches"`
 }
 
-func (s *Server) writePlateExport(ctx context.Context, w io.Writer, q plate.Query, records []plate.Record) error {
-	z := zip.NewWriter(w)
-	images, err := exportImages(ctx, z, s.plates.store, records)
-	if err != nil {
-		return err
+func (fields exportFields) filter(r plate.Record) plate.Record {
+	if !fields.Images {
+		r.ImageID, r.ImageNote, r.ImageWidth, r.ImageHeight, r.ImageQuality, r.Box = "", "", 0, 0, 0, [4]int{}
 	}
+	if !fields.Location {
+		r.Location, r.MergedLocations = nil, nil
+	}
+	if !fields.Matches {
+		r.Matches, r.Speech = []plate.Match{}, ""
+	}
+	return r
+}
+
+func (s *Server) writePlateExport(ctx context.Context, w io.Writer, q plate.Query, days []string, fields exportFields) error {
+	z := zip.NewWriter(w)
+	images := map[string]string{}
 	var catalog adapters.RecordingCatalog
 	var catalogOK bool
-	if len(records) > 0 {
+	if fields.Recordings && len(days) > 0 {
 		catalog, catalogOK = s.exportCatalog(ctx)
 	}
 	// Index by the days each file intersects, including midnight overlaps.
@@ -144,7 +132,10 @@ func (s *Server) writePlateExport(ctx context.Context, w io.Writer, q plate.Quer
 			clips[last] = append(clips[last], c)
 		}
 	}
-	shared := numbershare.Results(filepath.Dir(s.plates.dir))
+	var shared map[string]numbershare.Result
+	if fields.Share {
+		shared = numbershare.Results(filepath.Dir(s.plates.dir))
+	}
 	data, err := z.Create("records.json")
 	if err != nil {
 		return err
@@ -154,75 +145,122 @@ func (s *Server) writePlateExport(ctx context.Context, w io.Writer, q plate.Quer
 	}
 	enc := json.NewEncoder(data)
 	cache := new(exportDay)
-	for i, r := range records {
-		if err := ctx.Err(); err != nil {
+	count := 0
+	for _, day := range days {
+		records, err := s.plates.store.ListAll(plate.Query{From: day, To: day})
+		if err != nil {
 			return err
 		}
-		row := plateExportRow{Record: r, Images: []string{}, Track: []trips.TrackPoint{}, Recordings: []plateRecording{}}
-		sources := r.Sources()
-		if len(sources) > 1 {
-			row.Sources = sources
-		}
-		for _, source := range sources {
-			if id := source.ImageID; id != "" {
-				if name := images[id]; name != "" {
-					row.Images = append(row.Images, name)
-				} else {
-					row.MissingImages = append(row.MissingImages, id)
-				}
-			}
-		}
-		if len(sources) > 1 {
-			for _, source := range sources {
-				if result, ok := shared[source.ID]; ok {
-					if row.SourceResults == nil {
-						row.SourceResults = map[string]numbershare.Result{}
-					}
-					row.SourceResults[source.ID] = result
-				}
-			}
-		}
-		if value, ok := shared[r.ID]; ok && r.MergedCount == 0 {
-			row.NumberShare = &value
-		}
-		s.exportTrack(ctx, cache, &row)
-		if r.Source != "android" && len(row.Track) == 0 {
-			row.TrackPartial = true
-		}
-		if r.Source != "android" {
-			seen := map[string]bool{}
-			start, _ := trips.TrackDate(plate.Day(r.FirstSeen))
-			for day := start; !day.After(r.LastSeen) && ctx.Err() == nil; day = day.AddDate(0, 0, 1) {
-				for _, c := range clips[plate.Day(day)] {
-					if seen[c.ID] || c.StartAt.After(r.LastSeen) || !c.EndAt.After(r.FirstSeen) {
-						continue
-					}
-					seen[c.ID] = true
-					row.Recordings = append(row.Recordings, plateRecording{c, max(0, r.FirstSeen.Sub(c.StartAt).Seconds()), min(c.EndAt.Sub(c.StartAt).Seconds(), r.LastSeen.Sub(c.StartAt).Seconds())})
-				}
-			}
-			sort.SliceStable(row.Recordings, func(i, j int) bool { return row.Recordings[i].StartAt.Before(row.Recordings[j].StartAt) })
-		}
-		if i > 0 {
-			if _, err = io.WriteString(data, ","); err != nil {
+		for _, r := range records {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-		}
-		if err = enc.Encode(row); err != nil {
-			return err
+			row := plateExportRow{Record: fields.filter(r), Images: []string{}, plateDetails: plateDetails{Track: []trips.TrackPoint{}, Recordings: []plateRecording{}}}
+			sources := r.Sources()
+			for _, source := range sources {
+				if len(sources) > 1 {
+					row.Sources = append(row.Sources, fields.filter(source))
+				}
+				if id := source.ImageID; fields.Images && id != "" {
+					if _, seen := images[id]; !seen {
+						if path, e := s.plates.store.ImagePath(id); e == nil {
+							images[id] = path
+						}
+					}
+					if images[id] != "" {
+						row.Images = append(row.Images, "images/"+id+".jpg")
+					} else {
+						row.MissingImages = append(row.MissingImages, id)
+					}
+				}
+			}
+			if r.Imported {
+				details, e := s.plateArchiveDetails(r)
+				if e != nil {
+					return e
+				}
+				if fields.Share {
+					row.NumberShare, row.SourceResults = details.NumberShare, details.SourceResults
+				}
+				if fields.Track {
+					row.Track, row.TrackPartial = details.Track, details.TrackPartial
+				}
+				if fields.Recordings {
+					row.Recordings = details.Recordings
+				}
+			}
+			if !r.Imported && len(sources) > 1 {
+				for _, source := range sources {
+					if result, ok := shared[source.ID]; ok {
+						if row.SourceResults == nil {
+							row.SourceResults = map[string]numbershare.Result{}
+						}
+						row.SourceResults[source.ID] = result
+					}
+				}
+			}
+			if value, ok := shared[r.ID]; ok && !r.Imported && r.MergedCount == 0 {
+				row.NumberShare = &value
+			}
+			if fields.Track && !r.Imported {
+				s.exportTrack(ctx, cache, &row)
+			}
+			if fields.Track && r.Source != "android" && len(row.Track) == 0 {
+				row.TrackPartial = true
+			}
+			if fields.Recordings && !r.Imported && r.Source != "android" {
+				seen := map[string]bool{}
+				start, _ := trips.TrackDate(plate.Day(r.FirstSeen))
+				for day := start; !day.After(r.LastSeen) && ctx.Err() == nil; day = day.AddDate(0, 0, 1) {
+					for _, c := range clips[plate.Day(day)] {
+						if seen[c.ID] || c.StartAt.After(r.LastSeen) || !c.EndAt.After(r.FirstSeen) {
+							continue
+						}
+						seen[c.ID] = true
+						row.Recordings = append(row.Recordings, plateRecording{c, max(0, r.FirstSeen.Sub(c.StartAt).Seconds()), min(c.EndAt.Sub(c.StartAt).Seconds(), r.LastSeen.Sub(c.StartAt).Seconds())})
+					}
+				}
+				sort.SliceStable(row.Recordings, func(i, j int) bool { return row.Recordings[i].StartAt.Before(row.Recordings[j].StartAt) })
+			}
+			if count > 0 {
+				if _, err = io.WriteString(data, ","); err != nil {
+					return err
+				}
+			}
+			count++
+			if err = enc.Encode(row); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err = io.WriteString(data, "]"); err != nil {
 		return err
+	}
+	for id, path := range images {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		dst, err := z.CreateHeader(&zip.FileHeader{Name: "images/" + id + ".jpg", Method: zip.Store})
+		if err == nil {
+			_, err = io.Copy(dst, f)
+		}
+		f.Close()
+		if err != nil {
+			return err
+		}
 	}
 	manifest, err := z.Create("manifest.json")
 	if err != nil {
 		return err
 	}
 	if err = json.NewEncoder(manifest).Encode(map[string]any{
-		"schemaVersion": 1, "from": q.From, "to": q.To, "timezone": "Asia/Tokyo", "recordCount": len(records),
+		"schemaVersion": 1, "from": q.From, "to": q.To, "timezone": "Asia/Tokyo", "recordCount": count, "included": fields,
 		"catalogAvailable": catalogOK, "catalogTruncated": catalog.Truncated, "pendingFiles": catalog.PendingFiles, "unreadableFiles": catalog.UnreadableFiles,
-		"description": "records.json に検出記録、統合元、走行軌跡、録画情報を保存。startSeconds / endSeconds は各録画の先頭からの秒数。画像は images/ 内。動画本体は含みません。",
+		"description": "records.json に検出記録と選択した情報を保存。startSeconds / endSeconds は各録画の先頭からの秒数。画像は images/ 内。動画本体は含みません。",
 	}); err != nil {
 		return err
 	}
@@ -230,25 +268,50 @@ func (s *Server) writePlateExport(ctx context.Context, w io.Writer, q plate.Quer
 }
 
 func (s *Server) exportPlates(w http.ResponseWriter, r *http.Request) {
-	values, ok := strictQuery(w, r, "from", "to")
+	values, ok := strictQuery(w, r, "from", "to", "all", "images", "location", "track", "recordings", "share", "matches")
 	if !ok {
 		return
 	}
+	var fields exportFields
+	for key, dest := range map[string]*bool{"images": &fields.Images, "location": &fields.Location, "track": &fields.Track, "recordings": &fields.Recordings, "share": &fields.Share, "matches": &fields.Matches} {
+		if values.Has(key) && values.Get(key) != "true" && values.Get(key) != "false" {
+			fail(w, 400, "INVALID_QUERY", "出力項目を確認してください")
+			return
+		}
+		*dest = values.Get(key) != "false"
+	}
 	q := plate.Query{From: values.Get("from"), To: values.Get("to")}
-	from, err1 := trips.TrackDate(q.From)
-	to, err2 := trips.TrackDate(q.To)
-	if err1 != nil || err2 != nil || from.After(to) || to.Sub(from) > 366*24*time.Hour {
+	all := values.Get("all") == "true"
+	from, e1 := trips.TrackDate(q.From)
+	to, e2 := trips.TrackDate(q.To)
+	if all && (values.Has("from") || values.Has("to")) || !all && (values.Has("all") || e1 != nil || e2 != nil || from.After(to) || to.Sub(from) > 366*24*time.Hour) {
 		fail(w, 400, "INVALID_PERIOD", "エクスポート期間を確認してください")
 		return
 	}
-	records, err := s.plates.store.ListAll(q)
+	days, err := s.plates.store.RecordDays()
 	if err != nil {
 		fail(w, 503, "STORAGE_UNAVAILABLE", "記録を読み取れませんでした")
 		return
 	}
+	name := q.From + "_" + q.To
+	if all {
+		name = "all"
+		if len(days) > 0 {
+			q.From, q.To = days[len(days)-1], days[0]
+		}
+	} else {
+		selected := days[:0]
+		for _, day := range days {
+			if day >= q.From && day <= q.To {
+				selected = append(selected, day)
+			}
+		}
+		days = selected
+	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="np1-plates-`+q.From+"_"+q.To+`.zip"`)
-	if err = s.writePlateExport(r.Context(), w, q, records); err != nil {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", `attachment; filename="np1-plates-`+name+`.zip"`)
+	if err = s.writePlateExport(r.Context(), w, q, days, fields); err != nil {
 		// Never present a truncated archive as a completed download.
 		panic(http.ErrAbortHandler)
 	}
@@ -259,7 +322,8 @@ func (s *Server) editPlates(merge bool) http.HandlerFunc {
 		var body struct {
 			Records []plate.EditTarget `json:"records"`
 		}
-		if !decode(w, r, &body) {
+		// Allow 200 targets with 48-byte IDs, dates and merge counts.
+		if !decodeLimit(w, r, &body, 24*1024) {
 			return
 		}
 		p := s.plates

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,nextTick,onMounted,onUnmounted,ref,watch} from 'vue'
-import {AlertTriangle,CheckCircle2,ChevronDown,Cloud,Download,ExternalLink,MapPin,RefreshCw,RotateCcw,Search,Upload,UserPlus} from '@lucide/vue'
-import {api} from '../services/api'
+import {AlertTriangle,CheckCircle2,ChevronDown,Cloud,Download,FileInput,ExternalLink,MapPin,RefreshCw,RotateCcw,Search,Upload,UserPlus} from '@lucide/vue'
+import {api,apiUpload,bytes} from '../services/api'
 import {VectorMap,collection,feature,type LatLon} from '../services/vector-map'
 import {jstDay,plateSerial,type NumberShareSighting,type NumberShareSightings,type NumberShareStatus,type NumberShareUpload,type NumberShareVehicle,type NumberShareVehicles} from '../services/plate'
 
@@ -11,11 +11,39 @@ const managementURL=ref(''),adminKey=ref(''),showAdminKey=ref(false),clearAdminK
 const userHandle=ref(''),bootstrapKey=ref(''),showBootstrapKey=ref(false),registering=ref(false)
 const vehicleQuery=ref(''),serial=ref(''),category=ref('')
 const exportFrom=ref(jstDay(-6)),exportTo=ref(jstDay(0))
+const emit=defineEmits<{imported:[]}>()
+const exportAll=ref(false)
+const fields={images:'保存画像',location:'検出位置',track:'走行軌跡',recordings:'録画ファイル名・再生位置',share:'NumberShare照合結果',matches:'条件の一致・発話履歴'}
+const included=ref(Object.keys(fields))
 const exportURL=computed(()=>{
  const span=Date.parse(exportTo.value)-Date.parse(exportFrom.value)
- if(!(span>=0&&span<=366*86400000))return ''
- return '/api/v1/plate/records/export?'+new URLSearchParams({from:exportFrom.value,to:exportTo.value})
+ if(!exportAll.value&&!(span>=0&&span<=366*86400000))return ''
+ const params=new URLSearchParams(exportAll.value?{all:'true'}:{from:exportFrom.value,to:exportTo.value})
+ for(const field of Object.keys(fields))if(!included.value.includes(field))params.set(field,'false')
+ return '/api/v1/plate/records/export?'+params
 })
+const importFile=ref<File>(),importing=ref(false),importResult=ref(''),importError=ref('')
+const importInput=ref<HTMLInputElement>()
+function chooseArchive(){
+ importResult.value=importError.value=''
+ importFile.value=importInput.value?.files?.[0]
+ if(importFile.value&&importFile.value.size>1024**3){
+  importError.value='ZIPは1 GiB以内にしてください。期間を分けるか、保存画像を除外してエクスポートしてください。'
+  importFile.value=undefined
+ }
+}
+async function importArchive(){
+ if(!importFile.value||importing.value)return
+ importing.value=true
+ importResult.value=importError.value=''
+ try{
+  const result=await apiUpload<{imported:number;skipped:number;images:number}>('/plate/records/import',importFile.value,'application/zip')
+  importResult.value=`検出記録 ${result.imported}件・画像 ${result.images}枚を取り込みました。重複 ${result.skipped}件をスキップしました。`
+  if(importInput.value)importInput.value.value=''
+  importFile.value=undefined
+  if(result.imported)emit('imported')
+ }catch(e){importError.value=message(e)}finally{importing.value=false}
+}
 const uploadFrom=ref(jstDay(-6)),uploadTo=ref(jstDay(0)),uploading=ref(false)
 const loading=ref(false),saving=ref(false),checking=ref(false),error=ref(''),notice=ref(''),syncedAt=ref(''),online=ref(true)
 const configOpen=ref(true)
@@ -152,22 +180,43 @@ onUnmounted(()=>{if(statusTimer)clearInterval(statusTimer);map?.destroy()})
   <section class="panel share-upload">
    <div class="panel-head"><h2><Upload :size="18"/>期間を指定してアップロード</h2></div>
    <div class="share-panel-body">
-   <div class="plate-toolbar"><label>開始日<input v-model="uploadFrom" type="date"></label><label>終了日<input v-model="uploadTo" type="date"></label><button class="primary" :disabled="uploading||!status?.config.keyConfigured||!uploadFrom||!uploadTo" @click="uploadRange"><Upload :size="14"/>{{uploading?'追加中…':'この期間をアップロード'}}</button></div>
+   <div class="plate-toolbar share-range"><label>開始日<input v-model="uploadFrom" type="date"></label><label>終了日<input v-model="uploadTo" type="date"></label><button class="primary" :disabled="uploading||!status?.config.keyConfigured||!uploadFrom||!uploadTo" @click="uploadRange"><Upload :size="14"/>{{uploading?'追加中…':'この期間をアップロード'}}</button></div>
    <p class="hint">端末に保存された期間内の検知をすべて永続キューへ追加します。同じローカル記録は重複追加せず、リアルタイム送信が停止中でもこの手動アップロードは送信されます。</p>
    </div>
   </section>
 
   <section class="panel share-export">
-   <div class="panel-head"><h2><Download :size="18"/>期間を指定してエクスポート</h2></div>
+   <div class="panel-head"><h2><Download :size="18"/>検出記録をエクスポート</h2></div>
    <div class="share-panel-body">
-    <div class="plate-toolbar">
-     <label>開始日<input v-model="exportFrom" type="date" :max="exportTo"></label>
-     <label>終了日<input v-model="exportTo" type="date" :min="exportFrom"></label>
-     <a v-if="exportURL" class="primary compact" :href="exportURL" download><Download :size="14"/>この期間をエクスポート</a>
-     <button v-else class="primary compact" disabled>この期間をエクスポート</button>
+    <div class="share-period" role="radiogroup" aria-label="エクスポート期間">
+     <label><input v-model="exportAll" type="radio" name="export-period" :value="false">期間指定</label>
+     <label><input v-model="exportAll" type="radio" name="export-period" :value="true">全期間</label>
+    </div>
+    <div class="plate-toolbar share-range">
+     <label>開始日<input v-model="exportFrom" type="date" :max="exportTo" :disabled="exportAll"></label>
+     <label>終了日<input v-model="exportTo" type="date" :min="exportFrom" :disabled="exportAll"></label>
+     <a v-if="exportURL" class="primary" :href="exportURL" download><Download :size="14"/>{{exportAll?'全期間':'この期間'}}をエクスポート</a>
+     <button v-else class="primary" disabled>この期間をエクスポート</button>
     </div>
     <p v-if="!exportURL" class="plate-list-error" role="alert">開始日と終了日を確認し、366日以内の期間を選んでください。</p>
-    <p class="hint">本体の検出記録、保存画像、位置、走行軌跡、録画ファイル名と再生位置をZIPで保存します。動画本体は含みません。NumberShareへの送信はありません。</p>
+    <fieldset class="share-fields">
+     <legend>ZIPに含める情報</legend>
+     <label v-for="(label,key) in fields" :key="key"><input v-model="included" type="checkbox" :value="key">{{label}}</label>
+    </fieldset>
+    <p class="hint">ナンバー・検出日時・検出回数・認識精度は常に保存します。動画本体は含まれません。NumberShareへの送信はありません。</p>
+   </div>
+  </section>
+  <section class="panel share-import">
+   <div class="panel-head"><h2><FileInput :size="18"/>検出記録をインポート</h2></div>
+   <div class="share-panel-body">
+    <div class="share-file">
+     <label>NP1CCのエクスポートファイル<input ref="importInput" type="file" accept=".zip,application/zip" :disabled="importing" @change="chooseArchive"></label>
+     <button class="primary" :disabled="!importFile||importing" @click="importArchive"><FileInput :size="14"/>{{importing?'取り込み中…':'ZIPをインポート'}}</button>
+    </div>
+    <p v-if="importFile" class="hint">{{importFile.name}} · {{bytes(importFile.size)}}</p>
+    <p class="hint">ZIPは1 GiBまでです。既存の記録は上書きしません。削除済みの記録はZIPに含まれていれば復元します。NumberShareへの送信はありません。</p>
+    <p v-if="importResult" role="status" class="banner success">{{importResult}}</p>
+    <p v-if="importError" role="alert" class="plate-list-error">{{importError}}</p>
    </div>
   </section>
  </div>

@@ -82,6 +82,7 @@ type plateSpeaker interface {
 }
 
 type plateService struct {
+	importMu  sync.Mutex
 	sharingMu sync.Mutex
 	dir       string
 	store     *plate.Store
@@ -479,6 +480,8 @@ func (s *Server) registerPlate() {
 	s.mux.HandleFunc("POST /api/v1/plate/records/delete", s.editPlates(false))
 	s.mux.HandleFunc("POST /api/v1/plate/records/merge", s.editPlates(true))
 	s.mux.HandleFunc("GET /api/v1/plate/records/export", s.exportPlates)
+	s.mux.HandleFunc("POST /api/v1/plate/records/import", s.importPlates)
+	s.mux.HandleFunc("GET /api/v1/plate/records/{id}/track", s.importedPlateTrack)
 	p := s.plates
 	s.mux.HandleFunc("GET /api/v1/plate/status", func(w http.ResponseWriter, r *http.Request) {
 		settings := p.currentSettings()

@@ -22,23 +22,46 @@ const pendingSelection=computed(()=>{
  const ids=new Set(checked.value)
  return records.value.filter(item=>ids.has(item.record.id))
 })
-async function editRecords(remove?:PlateRecord){
+const deleteDialog=ref<HTMLDialogElement>()
+const deleteRows=ref<PlateRecord[]>([])
+const editDisabled=computed(()=>editing.value||loading.value||!checked.value.length||checked.value.length>200||pendingSelection.value.length!==checked.value.length)
+function requestDelete(){
+ if(editDisabled.value)return
+ deleteRows.value=pendingSelection.value.map(item=>item.record)
+ deleteDialog.value?.showModal()
+}
+async function editRecords(action:'merge'|'delete'){
+ const remove=action==='delete'
+ if(remove){
+  if(!deleteDialog.value?.open)return
+  deleteDialog.value.close()
+ }
  if(editing.value||loading.value)return
- const selected=remove?[remove]:pendingSelection.value.map(item=>item.record)
- if(!remove&&(selected.length<2||selected.length>200))return
+ const selected=remove?deleteRows.value:pendingSelection.value.map(item=>item.record)
+ if(remove){
+  const current=new Map(pendingSelection.value.map(({record:r})=>[r.id,r]))
+  if(current.size!==selected.length||selected.some(r=>{
+   const row=current.get(r.id)
+   return !row||row.firstSeen!==r.firstSeen||row.mergedCount!==r.mergedCount
+  })){
+   listError.value='記録が変わりました。削除せずに中止しました。選び直してください。'
+   return
+  }
+ }
+ if(editDisabled.value||(!remove&&selected.length<2))return
  const targets=selected.map(r=>({id:r.id,day:recordDay.format(new Date(r.firstSeen)),mergedCount:r.mergedCount??0}))
  editing.value=true
  listError.value=''
  sequence++
  try{
-  const result=await api<{record?:PlateRecord;warning?:string}>('/plate/records/'+(remove?'delete':'merge'),'POST',{records:targets})
+  const result=await api<{record?:PlateRecord;warning?:string}>('/plate/records/'+action,'POST',{records:targets})
   const ids=new Set(targets.map(t=>t.id))
   checked.value=checked.value.filter(id=>!ids.has(id))
   if(ids.has(selectedId.value))selectedId.value=''
   records.value=records.value.filter(item=>!ids.has(item.record.id))
   if(imageFor.value&&ids.has(imageFor.value.id))imageFor.value=undefined
   if(clipFor.value&&ids.has(clipFor.value.id))clipFor.value=undefined
-  notice.value=remove?'検出記録を削除しました':selected.length+'件を統合しました'
+  notice.value=selected.length+(remove?'件の検出記録を削除しました':'件を統合しました')
   await loadRecords()
   if(result.record&&records.value.some(item=>item.record.id===result.record!.id))await select(result.record.id,false)
   if(result.warning)listError.value=result.warning
@@ -182,6 +205,13 @@ function render(){
  if(bounds.length&&!fitted){map.fit(bounds,hasTrail?20:16);fitted=true}
  renderTiles()
 }
+async function plateTrail(r:PlateRecord,signal:AbortSignal){
+ if(!r.imported)return recordedTrailBetween(Date.parse(r.firstSeen),Date.parse(r.lastSeen),signal)
+ const day=recordDay.format(new Date(r.firstSeen))
+ const {points}=await api<{points:TrackPoint[]|null}>(`/plate/records/${encodeURIComponent(r.id)}/track?day=${day}`,'GET',undefined,true,signal)
+ if(!points||points.length<2)return {points:[],point:points?.[0]}
+ return {points,point:points[0]}
+}
 const trailKey=(r:PlateRecord)=>[r.id,r.firstSeen,r.lastSeen,r.mergedCount].join('/')
 const checkedCache=new Map<string,Awaited<ReturnType<typeof recordedTrailBetween>>>()
 const checkedLinks=collection()
@@ -225,7 +255,7 @@ async function compareTrails(){
   while(pending.length&&!request.signal.aborted){
    const r=pending.shift()!
    try{
-    const data=await recordedTrailBetween(Date.parse(r.firstSeen),Date.parse(r.lastSeen),request.signal)
+    const data=await plateTrail(r,request.signal)
     if(!request.signal.aborted)checkedCache.set(trailKey(r),data)
    }catch{failed++}
   }
@@ -257,7 +287,7 @@ async function loadTrail(){
  if(record.source==='android'||record.sightings<=1||!(last>first)){fallback();return}
  const request=new AbortController();trailRequest=request;trailMessage.value='検出区間の走行軌跡を読み込み中…'
  try{
-  const {points,point}=await recordedTrailBetween(first,last,request.signal)
+  const {points,point}=await plateTrail(record,request.signal)
   if(request.signal.aborted)return
   if(!points.length&&fallback())return
   if(points.length&&fixes.length){
@@ -331,12 +361,28 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
    </div>
    <p v-if="listError" class="plate-list-error" role="alert">{{listError}}</p>
    <p class="plate-count" role="status">{{loading?'読み込み中…':`${records.length.toLocaleString()} 件（条件に合致 ${matchedCount.toLocaleString()} 件 · 地図に表示 ${mappedCount.toLocaleString()} 件）`}}<span v-if="truncated"> · 新しい順に上限まで表示しています</span><span v-if="listReason"> · {{listReason}}</span></p>
-   <div v-if="checked.length" class="plate-selection" role="group" aria-label="検出記録の統合">
+   <div v-if="checked.length" class="plate-selection" role="group" aria-label="選択した検出記録の操作">
     <span>{{checked.length}}件を選択中</span>
     <button class="text-button" :disabled="editing" @click="checked=[]">選択解除</button>
-    <button class="primary compact" :disabled="editing||loading||checked.length<2||checked.length>200" @click="editRecords()"><Merge :size="15"/>選択した記録を統合</button>
-    <small v-if="checked.length>200">一度に統合できるのは200件までです。</small>
+    <button class="primary compact" :disabled="editDisabled||checked.length<2" @click="editRecords('merge')"><Merge :size="15"/>選択した記録を統合</button>
+    <button class="secondary compact plate-delete-selected" :disabled="editDisabled" aria-haspopup="dialog" @click="requestDelete"><Trash2 :size="15"/>選択した記録を削除</button>
+    <small v-if="checked.length>200">一度に統合・削除できるのは200件までです。</small>
    </div>
+   <dialog ref="deleteDialog" class="modal plate-delete-dialog" aria-labelledby="plate-delete-title" aria-describedby="plate-delete-note" @close="deleteRows=[]">
+    <h2 id="plate-delete-title">選択した{{deleteRows.length}}件を削除しますか？</h2>
+    <p id="plate-delete-note">検出記録と保存画像は元に戻せません。録画本体と走行ログは残ります。</p>
+    <ul>
+     <li v-for="row in deleteRows" :key="row.id">
+      <strong>{{plateDisplay(row)}}</strong>
+      <span>{{time(row.firstSeen)}}</span>
+      <small v-if="row.mergedCount">統合元の{{row.mergedCount}}件も削除されます</small>
+     </li>
+    </ul>
+    <div class="plate-delete-actions">
+     <button class="secondary" autofocus @click="deleteDialog?.close()">キャンセル</button>
+     <button class="primary" :disabled="editing||loading" @click="editRecords('delete')">{{deleteRows.length}}件を削除する</button>
+    </div>
+   </dialog>
    <div class="plate-split">
     <div class="plate-map-wrap"><div class="plate-map-frame"><div ref="mapEl" class="plate-map" role="region" aria-label="記録した場所の地図"></div><div v-if="!loading&&!mappedCount&&!trail.length&&!trailPoint" class="plate-map-placeholder"><MapPin :size="24"/><strong>地図に表示できる記録はありません</strong><span>{{records.length?'位置情報付きの記録を選ぶか、一覧から走行軌跡を確認できます。':'位置のある記録を取得すると、ここに表示します。'}}</span></div></div><div class="plate-legend"><span><i class="dot"></i>記録</span><span><i class="dot hit"></i>条件に合致</span><span v-if="trail.length" title="白丸が開始、緑の丸が終了"><i class="trail"></i>{{comparing?'チェックした記録の検出区間':'選択した記録の検出区間'}}</span><span v-if="comparing?trail.length&&checkedLinks.features.length:selectedRecord?.mergedCount&&trail.some((p,i)=>i>0&&p.segment!==trail[i-1]?.segment)">破線は測位の空白を結ぶ補助線</span></div><p v-if="trailMessage" class="plate-map-empty" role="status">{{trailMessage}}</p><p v-if="tileFailed" class="plate-map-empty" role="note">背景地図を読み込めませんでした。記録の位置は引き続き表示します。</p></div>
     <div ref="listEl" class="plate-list">
@@ -345,7 +391,7 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
      <h3 class="plate-day-heading"><time :datetime="group.day">{{group.label}}</time><span>{{group.items.length.toLocaleString()}} 件</span></h3>
      <article v-for="{record,imageAvailable,numberShare,thumbnail} in group.items" :key="record.id" :data-record="record.id" :class="['plate-item',{hit:record.matches.length,'shared-danger':numberShare?.status==='exact'&&numberShare.category==='危険',selected:record.id===selectedId,checked:checked.includes(record.id)}]">
       <!-- The plate is drawn like a Japanese number plate; details and actions sit to its right. -->
-      <label class="plate-pick"><input v-model="checked" type="checkbox" :value="record.id" :disabled="editing" :aria-label="plateDisplay(record)+' を統合対象に選択'"></label>
+      <label class="plate-pick"><input v-model="checked" type="checkbox" :value="record.id" :disabled="editing" :aria-label="plateDisplay(record)+' を選択'"></label>
       <div class="plate-item-visual">
       <button class="plate-item-main" :aria-pressed="record.id===selectedId" :aria-label="plateDisplay(record)" @click="select(record.id,true)">
        <span class="plate-badge" :class="{hit:record.matches.length}" :title="plateMissing(record)?'グレーの部分は読み取れなかった項目です':undefined" aria-hidden="true">
@@ -359,7 +405,7 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
        </button>
       </div>
       <div class="plate-item-info">
-       <span class="plate-meta" @click="select(record.id,true)"><span><time :datetime="record.firstSeen">{{time(record.firstSeen)}}</time><template v-if="time(record.firstSeen)!==time(record.lastSeen)">〜<time :datetime="record.lastSeen">{{endTime(record)}}</time></template></span><span v-if="record.source==='android'">スマホ撮影</span><span v-if="record.mergedCount" class="plate-merged">統合済み</span><span>{{record.sightings}}回検出</span><span>精度 {{Math.round(record.reading.confidence*100)}}%</span><span :class="{'plate-nofix':!record.location,'plate-estimated':record.location?.estimated}" :title="plateLocationNote(record)">{{plateLocationLabel(record)}}</span></span>
+       <span class="plate-meta" @click="select(record.id,true)"><span><time :datetime="record.firstSeen">{{time(record.firstSeen)}}</time><template v-if="time(record.firstSeen)!==time(record.lastSeen)">〜<time :datetime="record.lastSeen">{{endTime(record)}}</time></template></span><span v-if="record.source==='android'">スマホ撮影</span><span v-if="record.imported">取込済み</span><span v-if="record.mergedCount" class="plate-merged">統合済み</span><span>{{record.sightings}}回検出</span><span>精度 {{Math.round(record.reading.confidence*100)}}%</span><span :class="{'plate-nofix':!record.location,'plate-estimated':record.location?.estimated}" :title="plateLocationNote(record)">{{plateLocationLabel(record)}}</span></span>
       <div class="plate-item-extra">
        <span v-for="m in record.matches" :key="m.ruleId" class="plate-rule-tag">{{m.ruleName}}</span>
        <template v-if="numberShare?.status==='exact'">
@@ -373,14 +419,13 @@ onUnmounted(()=>{sequence++;trailRequest?.abort();if(statusTimer)clearInterval(s
        <span v-if="record.speech" class="plate-speech" :class="record.speech"><Volume2 :size="13"/>{{speechLabel(record.speech)}}</span>
       </div>
       </div>
-      <button type="button" class="icon-button plate-delete" title="この検出記録と保存画像を削除" :aria-label="plateDisplay(record)+' を削除'" :disabled="editing||loading" @click="editRecords(record)"><X :size="17"/></button>
      </article>
      </template>
     </div>
    </div>
   </section>
 
-  <PlateShare v-else-if="tab==='share'"/>
+  <PlateShare v-else-if="tab==='share'" @imported="loadRecords()"/>
   <section v-else-if="tab==='rules'&&draft" class="plate-rules" aria-label="条件と設定">
    <div class="panel plate-settings">
     <label class="plate-switch"><input v-model="draft.enabled" type="checkbox"><span><strong>ナンバーの記録を有効にする</strong><small>オフの間は、認識結果を記録しません。</small></span></label>

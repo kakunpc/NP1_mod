@@ -1,5 +1,6 @@
 """Create the minimal, hashed bundle used only for the DriveRec hook update."""
 import hashlib
+import json
 import pathlib
 import shutil
 
@@ -36,6 +37,11 @@ for relative in FILES:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
 shutil.copytree(SOURCE / "licenses", OUTPUT / "licenses")
+# Compact only the machine-readable index in the size-limited hook bundle.
+# Upstream license texts and the full installation inventory stay byte-exact.
+inventory = OUTPUT / "licenses/inventory.json"
+entries = json.loads(inventory.read_bytes())
+inventory.write_bytes(json.dumps(entries, separators=(",", ":")).encode("utf-8") + b"\n")
 
 lines = []
 for path in sorted(OUTPUT.rglob("*")):

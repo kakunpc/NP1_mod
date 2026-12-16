@@ -1074,7 +1074,7 @@ paths:
                 records:
                   type: array
                   minItems: 1
-                  maxItems: 1
+                  maxItems: 200
                   items: {$ref: '#/components/schemas/PlateEditTarget'}
       responses:
         '200': {description: 削除済み。ファイル消去や送信待ちの整理に失敗した場合はwarningを返す}
@@ -1083,17 +1083,56 @@ paths:
         '503': {description: 編集情報または記録の読み書きに失敗}
   /plate/records/export:
     get:
-      summary: 期間内の検出記録・保存画像・走行軌跡・録画情報をZIPで取得
-      description: 日本時間の検出開始日で抽出。manifest.json、records.json、保存されたJPEGを含む。動画本体は含まない。
+      summary: 選択した検出記録と付随情報をZIPで取得
+      description: 全期間はall=trueのみ、期間指定はfromとtoを指定。検出開始日（日本時間）で抽出し、統合元にも同じ出力設定を適用する。動画本体は含まない。
       parameters:
-        - {name: from, in: query, required: true, schema: {type: string, format: date}}
-        - {name: to, in: query, required: true, schema: {type: string, format: date}}
+        - {name: all, in: query, schema: {type: boolean, enum: [true]}}
+        - {name: from, in: query, schema: {type: string, format: date}}
+        - {name: to, in: query, schema: {type: string, format: date}}
+        - {name: images, in: query, description: 保存画像, schema: {type: boolean, default: true}}
+        - {name: location, in: query, description: 検出位置, schema: {type: boolean, default: true}}
+        - {name: track, in: query, description: 走行軌跡, schema: {type: boolean, default: true}}
+        - {name: recordings, in: query, description: 録画情報, schema: {type: boolean, default: true}}
+        - {name: share, in: query, description: NumberShare照合結果, schema: {type: boolean, default: true}}
+        - {name: matches, in: query, description: 条件一致と発話履歴, schema: {type: boolean, default: true}}
       responses:
         '200':
           description: 日付範囲の全件を含むZIP
           content: {application/zip: {schema: {type: string, format: binary}}}
         '400': {description: 期間が不正}
         '503': {description: 記録を読み取れない}
+  /plate/records/import:
+    post:
+      summary: NP1CCのZIPから既存の記録と重複しない履歴を追加
+      requestBody:
+        required: true
+        content: {application/zip: {schema: {type: string, format: binary}}}
+      responses:
+        '200':
+          description: 取り込み件数、重複件数、画像枚数
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imported, skipped, images]
+                properties:
+                  imported: {type: integer, minimum: 0}
+                  skipped: {type: integer, minimum: 0}
+                  images: {type: integer, minimum: 0}
+        '400': {description: ZIPの形式または記録が不正}
+        '409': {description: 別の取り込みが実行中または記録が変更済み}
+        '413': {description: ZIPが1 GiBを超過}
+        '503': {description: 記録の読み書きに失敗}
+        '507': {description: 保存先の空き容量不足}
+  /plate/records/{id}/track:
+    get:
+      summary: ZIPから取り込んだ検出記録に付属する軌跡
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: day, in: query, required: true, schema: {type: string, format: date}}
+      responses:
+        '200': {description: pointsに軌跡の配列を返す。軌跡なしの場合はnullまたは空配列}
+        '400': {description: 記録の指定が不正または読み取りに失敗}
   /plate/speech:
     get:
       summary: 発話の準備状態（音声の生成、条件ごとの準備、選べる声）

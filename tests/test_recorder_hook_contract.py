@@ -1,3 +1,4 @@
+import json
 import pathlib
 import subprocess
 import sys
@@ -120,6 +121,11 @@ class RecorderHookContractTests(unittest.TestCase):
             size = sum(path.stat().st_size for path in bundle.rglob("*") if path.is_file())
             self.assertLess(size, 20 * 1024 * 1024)
             self.assertFalse((bundle / "plate").exists())
+            source = ROOT / "artifacts/ncc/licenses"
+            self.assertEqual(json.loads((bundle / "licenses/inventory.json").read_bytes()),
+                             json.loads((source / "inventory.json").read_bytes()))
+            for notice in source.rglob("*.txt"):
+                self.assertEqual((bundle / "licenses" / notice.relative_to(source)).read_bytes(), notice.read_bytes())
 
     def test_broker_can_write_only_the_hook_owner_directory(self):
         unit = (ROOT / "systemd/np1-control-broker.service").read_text(encoding="utf8")

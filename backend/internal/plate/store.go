@@ -39,6 +39,7 @@ const (
 )
 
 type Record struct {
+	Imported        bool       `json:"imported,omitempty"`
 	Source          string     `json:"source,omitempty"`
 	ImageWidth      int        `json:"imageWidth,omitempty"`
 	ImageHeight     int        `json:"imageHeight,omitempty"`
@@ -506,6 +507,33 @@ func (q Query) accepts(r Record) bool {
 	return true
 }
 
+// RecordDays returns only journal days and live observations, newest first.
+// A full export reads one such day at a time, even beyond the search window.
+func (s *Store) RecordDays() ([]string, error) {
+	entries, err := os.ReadDir(s.recordsDir())
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		day, ok := strings.CutSuffix(entry.Name(), ".jsonl")
+		if ok && entry.Type().IsRegular() && dayPattern.MatchString(day) {
+			seen[day] = true
+		}
+	}
+	s.mu.Lock()
+	for _, r := range s.open {
+		seen[Day(r.FirstSeen)] = true
+	}
+	s.mu.Unlock()
+	days := make([]string, 0, len(seen))
+	for day := range seen {
+		days = append(days, day)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(days)))
+	return days, nil
+}
+
 // List returns matching records newest first and whether the limit cut it.
 func (s *Store) List(q Query) ([]Record, bool, error) {
 	return s.list(q, true)
@@ -657,6 +685,9 @@ func (s *Store) Usage() Usage {
 	s.mu.Lock()
 	u.OpenRecords = len(s.open)
 	s.mu.Unlock()
+	for _, f := range listFiles(filepath.Join(s.dir, "archive"), ".json.gz") {
+		u.RecordBytes += f.size
+	}
 	return u
 }
 
@@ -679,6 +710,12 @@ func (s *Store) Prune(settings Settings) (int, error) {
 	for _, f := range listFiles(s.recordsDir(), ".jsonl") {
 		day := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
 		if dayPattern.MatchString(day) && day < cutoff {
+			remove(f.path)
+		}
+	}
+	for _, f := range listFiles(filepath.Join(s.dir, "archive"), ".json.gz") {
+		name := filepath.Base(f.path)
+		if len(name) > 10 && dayPattern.MatchString(name[:10]) && name[:10] < cutoff {
 			remove(f.path)
 		}
 	}
