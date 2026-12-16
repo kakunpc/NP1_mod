@@ -116,6 +116,7 @@ type fullArchive struct {
 
 func (d device) downloadFull(ctx context.Context, item candidate, wifi bool) (*fullArchive, error) {
 	m := item.meta.Full
+	job(ctx).stage("storage")
 	needed := d.installBytes(m)
 	available, err := freeBytes(d.file("."))
 	if err != nil {
@@ -127,13 +128,17 @@ func (d device) downloadFull(ctx context.Context, item candidate, wifi bool) (*f
 	// A recorder change needs the verified ZIP again on the next boot,
 	// when the removable card might not be present.
 	var sd *os.File
-	if !d.recorderNeedsBoot(item.meta) {
+	needsBoot := d.recorderNeedsBoot(item.meta)
+	if !needsBoot {
 		sd, _ = openSDArchive(sdMount, m.AssetSize)
+	} else if t := job(ctx); t != nil {
+		// Waiting for the next boot cannot be timed.
+		t.applySeconds = 0
 	}
 	if sd == nil {
 		if available < needed+m.AssetSize {
 			failure := &spaceFailure{Needed: needed + m.AssetSize, Available: available}
-			if !d.recorderNeedsBoot(item.meta) {
+			if !needsBoot {
 				failure.ArchiveSize = m.AssetSize
 			}
 			return nil, failure
@@ -177,7 +182,11 @@ func (d device) fetchFullArchive(ctx context.Context, item candidate, wifi bool,
 		hash := sha256.New()
 		sink := &archiveWriter{Writer: w}
 		written := &countingWriter{Writer: io.MultiWriter(sink, hash)}
-		err := fetch(ctx, wifi, item.fullURL, m.AssetSize, written)
+		storage := "internal"
+		if sd != nil {
+			storage = "sd"
+		}
+		err := fetch(ctx, wifi, item.fullURL, m.AssetSize, job(ctx).download(written, "archive", m.AssetSize, storage))
 		if sink.err != nil {
 			return sink.err
 		}

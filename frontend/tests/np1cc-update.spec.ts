@@ -122,3 +122,53 @@ test('a space failure ends the busy state and shows the required space', async (
   await expect(check).toBeEnabled()
   await expect(panel.getByText('更新を適用中')).toHaveCount(0)
 })
+
+test('update shows stage progress, transfer speed, ETA and reconnects without stale estimates', async ({ page }) => {
+  test.skip(!reviewURL, 'Set NCC_UI_REVIEW_URL to an isolated static UI server.')
+  await page.setViewportSize({ width: 375, height: 800 })
+  const mib = 1024 * 1024
+  let step = 'download'
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/np1cc-update')) {
+      const common = { current: '1.0.0', settings: { mode: 'check', allow4G: false } }
+      if (step === 'offline') return route.abort()
+      if (step === 'done') return route.fulfill({ json: { ...common, result: 'updated', durationSeconds: 190, message: '配備一式の更新を適用しました' } })
+      const progress = step === 'download'
+        ? { stage: 'archive', done: 32 * mib, total: 128 * mib, unit: 'bytes', bytesPerSecond: mib, remainingSeconds: 96, estimatedRemainingSeconds: 176, storage: 'sd', elapsedSeconds: 37 }
+        : step === 'health' ? { stage: 'health', done: 0, total: 0, elapsedSeconds: 171 }
+        : { stage: 'installing', done: 42, total: 60, unit: 'files', elapsedSeconds: 155 }
+      return route.fulfill({ json: { ...common, phase: 'applying', progress } })
+    }
+    if (path.endsWith('/events')) return route.fulfill({ contentType: 'text/event-stream', body: ': fixture\n\n' })
+    if (path.endsWith('/auth/session')) return route.fulfill({ json: { csrf: 'fixture' } })
+    if (path.endsWith('/settings')) return route.fulfill({ json: { revision: 1, theme: 'dark', locale: 'ja', favorites: [] } })
+    if (path.endsWith('/capabilities')) return route.fulfill({ json: [] })
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(`${reviewURL}/#system/settings`)
+  const panel = page.getByRole('region', { name: 'NP1 Control Center の更新' })
+  const bar = panel.getByRole('progressbar')
+  await expect(bar).toHaveAccessibleName('配備一式をダウンロード中')
+  await expect(bar).toHaveAttribute('value', '25')
+  await expect(panel.getByText('32.0 MiB / 128 MiB')).toBeVisible()
+  await expect(panel.getByText('1.0 MiB/秒')).toBeVisible()
+  await expect(panel.locator('.metrics').getByText('SDカード', { exact: true })).toBeVisible()
+  await expect(panel.getByText('この工程の残り 約1分36秒')).toBeVisible()
+  await expect(panel.getByText('更新完了まで 約2分56秒')).toBeVisible()
+  await expect(panel.getByText('経過 37秒')).toBeVisible()
+  expect(await panel.locator('.update-progress').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  step = 'offline'
+  await expect(panel.getByRole('status')).toHaveText('管理画面の再接続を待っています', { timeout: 10000 })
+  await expect(panel.getByText('この工程の残り', { exact: false })).toHaveCount(0)
+  await expect(panel.getByText(/更新完了まで/)).toHaveCount(0)
+  step = 'files'
+  await expect(bar).toHaveAttribute('value', '70', { timeout: 10000 })
+  await expect(panel.getByText('42 / 60 件')).toBeVisible()
+  step = 'health'
+  await expect(bar).toHaveAccessibleName('更新後の動作を確認中', { timeout: 10000 })
+  await expect(bar).not.toHaveAttribute('value', /./)
+  step = 'done'
+  await expect(panel.getByRole('status')).toContainText('所要時間 3分10秒', { timeout: 10000 })
+  await expect(bar).toHaveCount(0)
+})

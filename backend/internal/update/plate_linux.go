@@ -63,7 +63,7 @@ func (d device) stagePlate(ctx context.Context, fetch downloadFunc, wifiOnly boo
 	return durableFile(d.file("candidate-plate.zip"), 0600, func(out io.Writer) error {
 		hash := sha256.New()
 		writer := &countingWriter{Writer: io.MultiWriter(out, hash)}
-		if err := fetch(ctx, wifiOnly, item.plateURL, p.AssetSize, writer); err != nil {
+		if err := fetch(ctx, wifiOnly, item.plateURL, p.AssetSize, job(ctx).download(writer, "models", p.AssetSize, "internal")); err != nil {
 			return err
 		}
 		if writer.n != p.AssetSize || fmt.Sprintf("%x", hash.Sum(nil)) != p.AssetSHA {

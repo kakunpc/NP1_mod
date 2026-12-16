@@ -96,8 +96,13 @@ func TestFullManifestUsesLegacyEnvelopeAndValidatesContents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fullMembers(z, m.Full); err != nil {
+	var progress Progress
+	tr := job(withProgress(context.Background(), m.Version, func(p Progress) { progress = p }))
+	if _, err := verifyMembers(z, m.Full, tr); err != nil {
 		t.Fatal(err)
+	}
+	if progress.Stage != "verifying" || progress.Unit != "bytes" || progress.Total <= 0 || progress.Done != progress.Total {
+		t.Fatal(progress)
 	}
 	m.Full.Files[0].SHA = digest([]byte("different"))
 	if _, err := fullMembers(z, m.Full); err == nil {

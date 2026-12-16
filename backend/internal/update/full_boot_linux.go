@@ -171,6 +171,7 @@ func (d device) resumeFull(ctx context.Context) error {
 	}
 	before, err := fullStockState(ctx)
 	if err == nil {
+		job(ctx).stage("health")
 		err = d.verifyFull(ctx, txn, before)
 	}
 	if err == nil && !fileMatches("/run/np1-control-update/ncc-updater", txn.Candidate, maxBinary) {
@@ -181,6 +182,7 @@ func (d device) resumeFull(ctx context.Context) error {
 		err = readJSON(d.file("state.json"), &s)
 	}
 	if err == nil {
+		s.DurationSeconds = 0
 		err = d.finishFull(txn, s)
 	}
 	if err != nil {
