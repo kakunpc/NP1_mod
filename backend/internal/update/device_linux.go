@@ -70,15 +70,16 @@ func (d device) listen() (*net.UnixListener, error) {
 }
 
 func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return runFetchChild(ctx, wifiOnly, address, limit, out)
+}
+
+// The caller supplies the deadline. Full archives have their own transfer budget.
+func runFetchChild(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
 	if !validURL(address, false) || limit < 1 || limit > maxFull {
 		return errors.New("更新ファイルを取得できません")
 	}
-	timeout := 2 * time.Minute
-	if limit > maxPlate {
-		timeout = 12 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	bin, err := os.Executable()
 	if err != nil {
 		return err
@@ -93,6 +94,9 @@ func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64,
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
 		if strings.Contains(stderr.String(), errNoWiFi.Error()) {
 			return errNoWiFi
 		}

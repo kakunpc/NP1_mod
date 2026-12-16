@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -144,7 +145,7 @@ func (d device) downloadFull(ctx context.Context, item candidate, wifi bool) (*f
 			return nil, failure
 		}
 	}
-	archive, err := d.fetchFullArchive(ctx, item, wifi, sd, fetchChild)
+	archive, err := d.fetchFullArchive(ctx, item, wifi, sd, runFetchChild)
 	if err != nil {
 		log.Printf("fetching full archive: %v", err)
 		return nil, archiveFailure(err, sd != nil)
@@ -152,7 +153,29 @@ func (d device) downloadFull(ctx context.Context, item candidate, wifi bool) (*f
 	return archive, nil
 }
 
+const (
+	archiveTimeout = 60 * time.Minute
+	archiveIdle    = 2 * time.Minute
+)
+
+var (
+	errArchiveIdle      = errors.New("配備ファイルの転送が停止しました")
+	errArchiveTimeout   = errors.New("配備ファイルの取得時間を超過しました")
+	errArchiveIntegrity = errors.New("配備ファイルのサイズまたはハッシュが一致しません")
+	errArchiveTransfer  = errors.New("配備ファイルのダウンロードに失敗しました")
+)
+
 func archiveFailure(err error, onSD bool) error {
+	switch {
+	case errors.Is(err, errArchiveIdle):
+		return &spaceFailure{Kind: "download-idle"}
+	case errors.Is(err, errArchiveTimeout):
+		return &spaceFailure{Kind: "download-timeout"}
+	case errors.Is(err, errArchiveTransfer):
+		return &spaceFailure{Kind: "download"}
+	case errors.Is(err, errArchiveIntegrity), errors.Is(err, zip.ErrFormat), errors.Is(err, zip.ErrChecksum):
+		return &spaceFailure{Kind: "archive-integrity"}
+	}
 	if errors.Is(err, unix.ENOSPC) {
 		if onSD {
 			return &spaceFailure{Kind: "sd-full"}
@@ -165,11 +188,15 @@ func archiveFailure(err error, onSD bool) error {
 // A failing child may hide ENOSPC behind a generic download error.
 type archiveWriter struct {
 	io.Writer
-	err error
+	idle *time.Timer
+	err  error
 }
 
 func (a *archiveWriter) Write(data []byte) (int, error) {
 	n, err := a.Writer.Write(data)
+	if n > 0 {
+		a.idle.Reset(archiveIdle)
+	}
 	if err != nil {
 		a.err = err
 	}
@@ -180,21 +207,32 @@ func (d device) fetchFullArchive(ctx context.Context, item candidate, wifi bool,
 	m := item.meta.Full
 	write := func(w io.Writer) error {
 		hash := sha256.New()
-		sink := &archiveWriter{Writer: w}
+		// Refresh only on bytes actually written, independent of UI progress sampling.
+		deadline, stop := context.WithTimeoutCause(ctx, archiveTimeout, errArchiveTimeout)
+		defer stop()
+		transfer, cancel := context.WithCancelCause(deadline)
+		defer cancel(nil)
+		idle := time.AfterFunc(archiveIdle, func() { cancel(errArchiveIdle) })
+		defer idle.Stop()
+		sink := &archiveWriter{Writer: w, idle: idle}
 		written := &countingWriter{Writer: io.MultiWriter(sink, hash)}
 		storage := "internal"
 		if sd != nil {
 			storage = "sd"
 		}
-		err := fetch(ctx, wifi, item.fullURL, m.AssetSize, job(ctx).download(written, "archive", m.AssetSize, storage))
+		err := fetch(transfer, wifi, item.fullURL, m.AssetSize, job(ctx).download(written, "archive", m.AssetSize, storage))
 		if sink.err != nil {
 			return sink.err
 		}
+		if cause := context.Cause(transfer); cause != nil {
+			log.Printf("archive download stopped after %d of %d bytes: %v", written.n, m.AssetSize, cause)
+			return cause
+		}
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errArchiveTransfer, err)
 		}
 		if written.n != m.AssetSize || fmt.Sprintf("%x", hash.Sum(nil)) != m.AssetSHA {
-			return errors.New("配備一式のダウンロードを検証できません")
+			return errArchiveIntegrity
 		}
 		return nil
 	}

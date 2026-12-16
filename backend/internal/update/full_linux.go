@@ -57,7 +57,7 @@ const fullAddressFamilies = "--property=RestrictAddressFamilies=AF_UNIX AF_INET 
 func startFullUnit(ctx context.Context, version string, legacy bool, run func(context.Context, string, ...string) ([]byte, error)) error {
 	args := []string{
 		"--unit=" + fullUnit, "--collect", "--no-block", "--property=Type=oneshot",
-		"--property=TimeoutStartSec=25min", "--property=RuntimeDirectory=" + fullUnit,
+		fmt.Sprintf("--property=TimeoutStartSec=%dmin", (archiveTimeout+20*time.Minute)/time.Minute), "--property=RuntimeDirectory=" + fullUnit,
 		"--property=RuntimeDirectoryMode=0755", "--property=UMask=0077",
 		"--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
 		"--property=ReadWritePaths=" + baseDir + " " + unitDir + " " + fullRun + " -/run/np1-control-update -" + sdMount,
