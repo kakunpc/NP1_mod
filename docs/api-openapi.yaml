@@ -797,7 +797,30 @@ paths:
     get:
       summary: NP1 Control Centerの現在版、更新候補、設定と適用結果
       responses:
-        '200': {description: 更新サービスの状態}
+        '200':
+          description: 更新サービスの状態。進捗と所要時間は対応版で計測できる場合のみ返す。
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  phase: {type: string, enum: [checking, downloading, applying]}
+                  durationSeconds: {type: integer, minimum: 0, description: 成功した更新の所要秒数}
+                  progress:
+                    type: object
+                    required: [stage, done, total, elapsedSeconds, sampledAt]
+                    properties:
+                      version: {type: string}
+                      stage: {type: string, description: '現在の工程。例 archive、verifying、installing、health、rollback'}
+                      storage: {type: string, enum: [sd, internal]}
+                      unit: {type: string, enum: [bytes, files]}
+                      done: {type: integer, format: int64, minimum: 0}
+                      total: {type: integer, format: int64, minimum: 0, description: 現在の工程の総量。0なら不定}
+                      bytesPerSecond: {type: integer, minimum: 0}
+                      elapsedSeconds: {type: integer, minimum: 0, description: 今回の更新開始からの秒数}
+                      remainingSeconds: {type: integer, minimum: 0, description: 現在の工程の推定残り秒数}
+                      estimatedRemainingSeconds: {type: integer, minimum: 0, description: 配備一式の更新完了までの推定残り秒数}
+                      sampledAt: {type: string, format: date-time}
         '503': {description: 更新サービスが未導入または停止中}
     put:
       summary: NP1 Control Centerの更新モードと利用回線を保存

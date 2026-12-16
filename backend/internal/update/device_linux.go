@@ -238,7 +238,7 @@ func (d device) stage(ctx context.Context, fetch downloadFunc, wifiOnly bool, it
 	defer os.Remove(compressed.Name())
 	defer compressed.Close()
 	hash := sha256.New()
-	if err := fetch(ctx, wifiOnly, item.url, m.AssetSize, io.MultiWriter(compressed, hash)); err != nil {
+	if err := fetch(ctx, wifiOnly, item.url, m.AssetSize, job(ctx).download(io.MultiWriter(compressed, hash), "binary", m.AssetSize, "internal")); err != nil {
 		return err
 	}
 	size, err := compressed.Seek(0, io.SeekCurrent)
@@ -258,6 +258,7 @@ func (d device) stage(ctx context.Context, fetch downloadFunc, wifiOnly bool, it
 			return err
 		}
 	}
+	job(ctx).stage("unpacking")
 	return durableFile(d.file("candidate.ncc"), 0700, func(out io.Writer) error {
 		hash.Reset()
 		n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(archive, m.BinarySize+1))
@@ -475,6 +476,7 @@ func (d device) switchAndVerify(ctx context.Context, m manifest, before []byte, 
 			return err
 		}
 	}
+	job(ctx).stage("restarting")
 	if err := d.restartAndVerify(ctx, m.BinarySHA, txn.LEDWasActive); err != nil {
 		return err
 	}

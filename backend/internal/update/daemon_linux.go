@@ -42,40 +42,45 @@ type queued struct {
 }
 
 type state struct {
-	Settings    settings    `json:"settings"`
-	Current     string      `json:"current"`
-	Highest     string      `json:"highest,omitempty"`
-	LastChecked *time.Time  `json:"lastChecked,omitempty"`
-	NextCheck   time.Time   `json:"nextCheck"`
-	Result      string      `json:"result,omitempty"`
-	Message     string      `json:"message,omitempty"`
-	Latest      *candidate  `json:"latest,omitempty"`
-	Candidates  []candidate `json:"candidates,omitempty"`
-	Pending     *queued     `json:"pending,omitempty"`
-	FailedSHA   string      `json:"failedSha,omitempty"`
+	FullApplySeconds int64       `json:"fullApplySeconds,omitempty"`
+	DurationSeconds  int64       `json:"durationSeconds,omitempty"`
+	Settings         settings    `json:"settings"`
+	Current          string      `json:"current"`
+	Highest          string      `json:"highest,omitempty"`
+	LastChecked      *time.Time  `json:"lastChecked,omitempty"`
+	NextCheck        time.Time   `json:"nextCheck"`
+	Result           string      `json:"result,omitempty"`
+	Message          string      `json:"message,omitempty"`
+	Latest           *candidate  `json:"latest,omitempty"`
+	Candidates       []candidate `json:"candidates,omitempty"`
+	Pending          *queued     `json:"pending,omitempty"`
+	FailedSHA        string      `json:"failedSha,omitempty"`
 }
 
 type status struct {
-	Settings       settings    `json:"settings"`
-	Current        string      `json:"current"`
-	Latest         *candidate  `json:"latest,omitempty"`
-	Candidates     []candidate `json:"candidates,omitempty"`
-	PendingVersion string      `json:"pendingVersion,omitempty"`
-	LastChecked    *time.Time  `json:"lastChecked,omitempty"`
-	Phase          string      `json:"phase,omitempty"`
-	Result         string      `json:"result,omitempty"`
-	Message        string      `json:"message,omitempty"`
+	DurationSeconds int64       `json:"durationSeconds,omitempty"`
+	Progress        *Progress   `json:"progress,omitempty"`
+	Settings        settings    `json:"settings"`
+	Current         string      `json:"current"`
+	Latest          *candidate  `json:"latest,omitempty"`
+	Candidates      []candidate `json:"candidates,omitempty"`
+	PendingVersion  string      `json:"pendingVersion,omitempty"`
+	LastChecked     *time.Time  `json:"lastChecked,omitempty"`
+	Phase           string      `json:"phase,omitempty"`
+	Result          string      `json:"result,omitempty"`
+	Message         string      `json:"message,omitempty"`
 }
 
 type daemon struct {
-	mu    sync.Mutex
-	state state
-	phase string
-	boot  string
-	repo  string
-	key   ed25519.PublicKey
-	dev   device
-	fetch downloadFunc
+	mu       sync.Mutex
+	state    state
+	phase    string
+	progress *Progress
+	boot     string
+	repo     string
+	key      ed25519.PublicKey
+	dev      device
+	fetch    downloadFunc
 }
 
 func validMode(mode string) bool {
@@ -89,6 +94,12 @@ func validMode(mode string) bool {
 func (d *daemon) statusLocked() status {
 	s := d.state
 	view := status{Settings: s.Settings, Current: s.Current, Latest: s.Latest, Candidates: s.Candidates, LastChecked: s.LastChecked, Phase: d.phase, Result: s.Result, Message: s.Message}
+	if s.Result == "updated" && d.phase == "" {
+		view.DurationSeconds = s.DurationSeconds
+	}
+	if d.progress != nil && d.phase != "" {
+		view.Progress = d.progress.current(time.Now())
+	}
 	if s.Pending != nil {
 		view.PendingVersion = s.Pending.Version
 	}
@@ -270,7 +281,17 @@ func (d *daemon) setPhase(phase string) {
 func (d *daemon) run(action, version string, next state) {
 	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Minute)
 	defer cancel()
+	ctx = withProgress(ctx, version, func(p Progress) {
+		d.mu.Lock()
+		d.progress = &p
+		d.mu.Unlock()
+	})
+	job(ctx).stage("checking")
+	next.DurationSeconds = 0
 	err := d.runJob(ctx, action, version, &next)
+	if err == nil && next.Result == "updated" {
+		next.DurationSeconds = int64(time.Since(job(ctx).start) / time.Second)
+	}
 	if err != nil {
 		next.Result, next.Message = "error", err.Error()
 		if errors.Is(err, errNoWiFi) {
@@ -289,6 +310,7 @@ func (d *daemon) run(action, version string, next state) {
 		d.state = next
 	}
 	d.phase = ""
+	d.progress = nil
 }
 
 func (d *daemon) runJob(ctx context.Context, action, version string, next *state) error {
@@ -351,6 +373,9 @@ func (d *daemon) runJob(ctx context.Context, action, version string, next *state
 			next.Candidates = append(next.Candidates, item)
 			continue
 		}
+		if t := job(ctx); t != nil {
+			t.last.Version = item.Version
+		}
 		if item.meta.Full == nil {
 			d.setPhase("downloading")
 			if err := d.dev.stage(ctx, d.fetch, wifiOnly, item); err != nil {
@@ -410,6 +435,10 @@ func (d *daemon) compatible(m manifest, s *state) error {
 
 func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 	d.setPhase("applying")
+	if t := job(ctx); t != nil {
+		t.last.Version = pending.Version
+		t.stage("preparing")
+	}
 	m, err := verifyManifest(pending.Raw, pending.Signature, d.key)
 	if err == nil {
 		err = d.compatible(m, next)
@@ -431,6 +460,9 @@ func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 		if err := os.Remove(spaceFailurePath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		if t := job(ctx); t != nil {
+			_ = durableJSON(startFile, jobStart{Version: m.Version, At: t.start})
+		}
 		if err := launchFull(ctx, m.Version, false); err != nil {
 			return err
 		}
@@ -442,6 +474,7 @@ func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 		next.Result, next.Message = "applying", "配備一式の更新を開始しました"
 		return nil
 	}
+	job(ctx).stage("installing")
 	err = d.dev.apply(ctx, m)
 	if errors.Is(err, errUpdateBusy) || errors.Is(err, errUpdateNotReady) {
 		if next.Pending == nil {

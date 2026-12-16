@@ -2,8 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RefreshCw } from '@lucide/vue'
 import { api, bytes, date } from '../services/api'
-import { updateEndpoint as endpoint, type UpdateSettings as Settings, type UpdateStatus as Status } from '../services/np1cc-update'
-const labels = { checking: '更新を確認中', downloading: 'ダウンロード中', applying: '更新を適用中' }
+import { updateDuration, updateEndpoint as endpoint, type UpdateSettings as Settings, type UpdateStatus as Status } from '../services/np1cc-update'
+import UpdateProgress from './UpdateProgress.vue'
 const status = ref<Status>()
 const draft = ref<Settings>({ mode: 'check', allow4G: false })
 const error = ref('')
@@ -103,7 +103,11 @@ onUnmounted(() => clearInterval(polling))
         <details v-if="target?.notes"><summary>変更内容</summary><p class="update-notes">{{ target.notes }}</p></details>
         <p v-if="status.pendingVersion">v{{ status.pendingVersion }} をダウンロード済みです。</p>
         <p v-if="!waitingForWeb && !status.phase && status.result === 'error' && status.message" role="alert">{{ status.message }}</p>
-        <p v-else-if="waitingForWeb || status.phase || status.message" role="status">{{ waitingForWeb ? '管理画面の再接続を待っています' : status.phase ? labels[status.phase] : status.message }}</p>
+        <UpdateProgress v-else-if="status.phase" :phase="status.phase" :progress="status.progress" :reconnecting="waitingForWeb" />
+        <p v-else-if="status.message" role="status">
+          {{ status.message }}
+          <span v-if="status.result === 'updated' && status.durationSeconds">（所要時間 {{ updateDuration(status.durationSeconds) }}）</span>
+        </p>
         <div class="update-actions">
           <button class="secondary" :disabled="busy || dirty" @click="submit('check')">更新を確認</button>
           <button class="primary" :disabled="busy || dirty || !applyVersion" @click="confirming = applyVersion ?? ''">即時更新を実行</button>

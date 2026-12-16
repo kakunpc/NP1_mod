@@ -172,6 +172,11 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 		return errors.New("対象のNP1用更新サービスではありません")
 	}
 	d := device{base: baseDir}
+	ctx = withProgress(ctx, version, publishFull)
+	if !legacy {
+		job(ctx).resumeClock(startFile)
+	}
+	job(ctx).stage("preparing")
 	if err := durableFile(filepath.Join(fullRun, "version"), 0644, func(w io.Writer) error { _, err := io.WriteString(w, version); return err }); err != nil {
 		return err
 	}
@@ -252,6 +257,10 @@ func ownerUnitsOnOverlay() bool {
 }
 
 func fullMembers(zipFile *zip.Reader, m *fullManifest) (map[string]*zip.File, error) {
+	return verifyMembers(zipFile, m, nil)
+}
+
+func verifyMembers(zipFile *zip.Reader, m *fullManifest, t *tracker) (map[string]*zip.File, error) {
 	if len(zipFile.File) != len(m.Files) {
 		return nil, errors.New("配備一式のファイル数が一致しません")
 	}
@@ -262,6 +271,11 @@ func fullMembers(zipFile *zip.Reader, m *fullManifest) (map[string]*zip.File, er
 		}
 		entries[f.Name] = f
 	}
+	var total, verified int64
+	for _, f := range m.Files {
+		total += f.Size
+	}
+	t.begin("verifying", "bytes", total, "")
 	for _, f := range m.Files {
 		entry := entries[f.Path]
 		if entry == nil || entry.UncompressedSize64 != uint64(f.Size) {
@@ -270,6 +284,8 @@ func fullMembers(zipFile *zip.Reader, m *fullManifest) (map[string]*zip.File, er
 		if err := writeFullMember(io.Discard, entry, f); err != nil {
 			return nil, err
 		}
+		verified += f.Size
+		t.count(verified)
 	}
 	modelEntry := entries["plate/models/model-manifest.json"]
 	if modelEntry == nil {
@@ -557,9 +573,20 @@ func (d device) saveFullBackup(m manifest, sourceBinary, units string, active []
 
 func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBinary string) error {
 	m := item.meta
+	t := job(ctx)
+	if t != nil {
+		t.applySeconds = s.FullApplySeconds
+		if t.applySeconds <= 0 || t.applySeconds > 25*60 {
+			// First full update: a rough allowance for validation and service switching.
+			t.applySeconds = 90
+		}
+	}
 	zipFile, err := d.downloadFull(ctx, item, !s.Settings.Allow4G)
 	if err != nil {
 		return err
+	}
+	if t != nil {
+		t.downloaded = t.now()
 	}
 	keepArchive := false
 	defer func() {
@@ -598,6 +625,7 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 	if err != nil {
 		return err
 	}
+	job(ctx).stage("backup")
 	txn, err := d.saveFullBackup(m, sourceBinary, unitDir, active)
 	if err != nil {
 		return err
@@ -606,19 +634,22 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 	if err != nil {
 		recovery, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
+		job(ctx).stage("rollback")
 		if rollback := d.restoreFull(recovery, unitDir, true); rollback != nil {
 			return errors.Join(err, rollback)
 		}
 		return err
 	}
+	job(ctx).stage("cleanup")
 	return d.commitFull()
 }
 
 func verifyFullImage(ctx context.Context, zipFile *zip.Reader, m manifest, work string) (map[string]*zip.File, fullFile, error) {
-	entries, err := fullMembers(zipFile, m.Full)
+	entries, err := verifyMembers(zipFile, m.Full, job(ctx))
 	if err != nil {
 		return nil, fullFile{}, err
 	}
+	job(ctx).stage("self-test")
 	var image fullFile
 	for _, f := range m.Full.Files {
 		if f.Path == "bin/ncc" {
@@ -643,18 +674,26 @@ func verifyFullImage(ctx context.Context, zipFile *zip.Reader, m manifest, work 
 }
 
 func (d device) switchFull(ctx context.Context, m manifest, files map[string]*zip.File, image fullFile, txn fullTransaction, uid string, owner bool, before []byte, s state) error {
+	job(ctx).stage("stopping")
 	if err := fullSystemctl(ctx, append([]string{"stop"}, txn.Active...)...); err != nil {
 		return err
 	}
 	if err := d.installFull(ctx, m, files, image, &txn, uid, owner, filepath.Join(fullRun, "candidate")); err != nil {
 		return err
 	}
+	job(ctx).stage("restarting")
 	workers := slices.DeleteFunc(slices.Clone(txn.Active), func(unit string) bool { return unit == "np1-control-update.service" })
 	if err := fullSystemctl(ctx, append([]string{"start"}, workers...)...); err != nil {
 		return err
 	}
+	job(ctx).stage("health")
 	if err := d.verifyFull(ctx, txn, before); err != nil {
 		return err
+	}
+	if t := job(ctx); t != nil && !t.downloaded.IsZero() {
+		now := t.now()
+		s.FullApplySeconds = int64(now.Sub(t.downloaded) / time.Second)
+		s.DurationSeconds = int64(now.Sub(t.start) / time.Second)
 	}
 	if err := d.finishFull(txn, s); err != nil {
 		return err
@@ -669,6 +708,9 @@ func (d device) switchFull(ctx context.Context, m manifest, files map[string]*zi
 }
 
 func (d device) installFull(ctx context.Context, m manifest, files map[string]*zip.File, image fullFile, txn *fullTransaction, uid string, owner bool, candidate string) error {
+	t := job(ctx)
+	t.begin("installing", "files", int64(len(m.Full.Files)), "")
+	var installed int64
 	// Replace the recovery executable first. The pre-existing recovery unit
 	// can now restore the full transaction before owner services start.
 	updater := filepath.Join(d.base, "bin/ncc-updater")
@@ -683,6 +725,8 @@ func (d device) installFull(ctx context.Context, m manifest, files map[string]*z
 					return err
 				}
 			}
+			installed++
+			t.count(installed)
 			break
 		}
 	}
@@ -701,6 +745,8 @@ func (d device) installFull(ctx context.Context, m manifest, files map[string]*z
 				return err
 			}
 		}
+		installed++
+		t.count(installed)
 	}
 	return fullSystemctl(ctx, "daemon-reload")
 }

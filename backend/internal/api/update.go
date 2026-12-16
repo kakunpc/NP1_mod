@@ -46,6 +46,9 @@ func (t fullUpdateStatusTransport) RoundTrip(req *http.Request) (*http.Response,
 	var status map[string]json.RawMessage
 	if json.Unmarshal(data, &status) == nil && status != nil {
 		setFullUpdateStatus(status, update.LegacySpaceFailure(version))
+		if p := update.FullProgress(version); p != nil && status["phase"] != nil {
+			status["progress"], _ = json.Marshal(p)
+		}
 		data, _ = json.Marshal(status)
 	}
 	response.Body = io.NopCloser(bytes.NewReader(data))
@@ -54,6 +57,8 @@ func (t fullUpdateStatusTransport) RoundTrip(req *http.Request) (*http.Response,
 }
 
 func setFullUpdateStatus(status map[string]json.RawMessage, failure string) {
+	delete(status, "progress")
+	delete(status, "durationSeconds")
 	if failure != "" {
 		delete(status, "phase")
 		status["result"] = json.RawMessage(`"error"`)
