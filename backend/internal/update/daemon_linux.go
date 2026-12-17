@@ -42,6 +42,7 @@ type queued struct {
 }
 
 type state struct {
+	ApplyBoot        string      `json:"applyBoot,omitempty"`
 	FullApplySeconds int64       `json:"fullApplySeconds,omitempty"`
 	DurationSeconds  int64       `json:"durationSeconds,omitempty"`
 	Settings         settings    `json:"settings"`
@@ -168,6 +169,7 @@ func (d *daemon) handler() http.Handler {
 		next.Settings = settings{Mode: opts.Mode, Allow4G: *opts.Allow4G}
 		cancelledFull := false
 		if opts.Mode == modeOff {
+			next.ApplyBoot = ""
 			if _, err := os.Lstat(d.dev.file(fullBootPlan)); err == nil {
 				lock, err := d.dev.lock()
 				if err != nil {
@@ -254,9 +256,23 @@ func (d *daemon) tick() {
 		}
 		return
 	}
+	if version := interruptedTransfer(d.state, d.boot); version != "" && d.phase == "" {
+		// Resume once on the next boot, using the exact requested release.
+		// Re-fetch signed metadata. Never resume a half-installed transaction.
+		d.startLocked("apply", version)
+		return
+	}
 	if action := scheduledAction(d.state, d.phase, d.boot, time.Now()); action != "" {
 		d.startLocked(action, "")
 	}
+}
+
+func interruptedTransfer(s state, boot string) string {
+	if s.Result != "applying" || s.ApplyBoot == "" || s.ApplyBoot == boot || s.Latest == nil || s.Pending != nil ||
+		!stableTag.MatchString("v"+s.Latest.Version) || versionCompare(s.Latest.Version, s.Current) <= 0 {
+		return ""
+	}
+	return s.Latest.Version
 }
 
 func scheduledAction(s state, phase, boot string, now time.Time) string {
@@ -358,6 +374,9 @@ func (d *daemon) runJob(ctx context.Context, action, version string, next *state
 			if err := d.compatible(item.meta, next); err != nil {
 				item.Reason = err.Error()
 			}
+		}
+		if item.Reason == "" && item.meta.Full != nil && item.meta.Full.Delta != nil {
+			item.Size = d.dev.selectArchive(item, d.dev.binary()).Size
 		}
 		if next.Latest == nil || next.Latest.Reason != "" && item.Reason == "" {
 			next.Latest = &item
@@ -471,6 +490,7 @@ func (d *daemon) apply(ctx context.Context, next *state, pending queued) error {
 		if next.Latest == nil || next.Latest.Version != m.Version {
 			next.Latest = &candidate{Version: m.Version, Size: m.Full.AssetSize}
 		}
+		next.ApplyBoot = d.boot
 		next.Result, next.Message = "applying", "配備一式の更新を開始しました"
 		return nil
 	}

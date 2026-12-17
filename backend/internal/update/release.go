@@ -17,19 +17,21 @@ import (
 )
 
 const (
-	Version       = "0.9.2"
-	bridgeVersion = "0.9.1"
-	Socket        = "/run/np1-control-update/control.sock"
-	manifestName  = "np1cc-update.json"
-	sigName       = "np1cc-update.json.sig"
-	assetName     = "np1cc-update-linux-arm64.gz"
-	plateName     = "np1cc-update-plate.zip"
-	fullName      = "np1cc-update-full.zip"
-	maxMetadata   = 64 << 10
-	maxBinary     = 48 << 20
-	maxAsset      = 32 << 20
-	maxPlate      = 96 << 20
-	maxFull       = 384 << 20
+	Version        = "0.9.3"
+	bridgeVersion  = "0.9.1"
+	handoffVersion = "0.9.3"
+	deltaName      = "np1cc-update-delta.zip"
+	Socket         = "/run/np1-control-update/control.sock"
+	manifestName   = "np1cc-update.json"
+	sigName        = "np1cc-update.json.sig"
+	assetName      = "np1cc-update-linux-arm64.gz"
+	plateName      = "np1cc-update-plate.zip"
+	fullName       = "np1cc-update-full.zip"
+	maxMetadata    = 64 << 10
+	maxBinary      = 48 << 20
+	maxAsset       = 32 << 20
+	maxPlate       = 96 << 20
+	maxFull        = 384 << 20
 )
 
 var (
@@ -56,6 +58,7 @@ type manifest struct {
 	Full       *fullManifest  `json:"full,omitempty"`
 	// Old launchers must install the fixed binary before starting the full job.
 	BridgeFull *fullManifest `json:"bridgeFull,omitempty"`
+	Handoff    *fullManifest `json:"handoffFull,omitempty"`
 }
 
 type plateManifest struct {
@@ -119,6 +122,12 @@ func verifyManifest(raw, sig []byte, key ed25519.PublicKey) (manifest, error) {
 	}
 	// The signature covers both stages. Only the one compatibility release
 	// may use this field. Apply the normal full-package checks after decoding.
+	if m.Handoff != nil {
+		if m.Version != handoffVersion || m.Schema != 1 || m.Full != nil || m.BridgeFull != nil || m.Handoff.Transition != nil {
+			return manifest{}, errors.New("更新サービスの移行情報が不正です")
+		}
+		m.Full, m.Handoff = m.Handoff, nil
+	}
 	if m.BridgeFull != nil {
 		if m.Version != bridgeVersion || m.Schema != 1 || m.Full != nil || m.BridgeFull.Transition != nil {
 			return manifest{}, errors.New("互換更新の配備情報が不正です")
@@ -190,7 +199,13 @@ func validURL(raw string, redirect bool) bool {
 }
 
 func downloadHTTP(ctx context.Context, client *http.Client, address string, limit int64, out io.Writer) error {
-	if !validURL(address, false) {
+	return downloadRange(ctx, client, address, limit, 0, out)
+}
+
+var errRangeUnsupported = errors.New("配布先が途中からの取得に対応していません")
+
+func downloadRange(ctx context.Context, client *http.Client, address string, limit, offset int64, out io.Writer) error {
+	if offset < 0 || offset >= limit || !validURL(address, false) {
 		return errors.New("配布先のURLが不正です")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
@@ -198,6 +213,9 @@ func downloadHTTP(ctx context.Context, client *http.Client, address string, limi
 		return err
 	}
 	req.Header.Set("User-Agent", "NP1-Control-Center-Updater")
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
 	if req.URL.Hostname() == "api.github.com" {
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -207,7 +225,15 @@ func downloadHTTP(ctx context.Context, client *http.Client, address string, limi
 		return err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	if offset > 0 {
+		if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			return errRangeUnsupported
+		}
+		if res.StatusCode != http.StatusPartialContent || res.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", offset, limit-1, limit) {
+			return errors.New("再開位置が一致しません")
+		}
+		limit -= offset
+	} else if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("GitHub HTTP %d", res.StatusCode)
 	}
 	if res.ContentLength > limit {
@@ -228,6 +254,7 @@ type candidate struct {
 	url      string
 	plateURL string
 	fullURL  string
+	deltaURL string
 	raw      []byte
 	sig      []byte
 	meta     manifest
@@ -302,6 +329,10 @@ func releaseCandidate(ctx context.Context, fetch downloadFunc, key ed25519.Publi
 			item.Reason = "配備一式の更新ファイルが見つかりません"
 		}
 		item.Size = item.meta.Full.AssetSize
+		// The full archive remains usable without the optional delta.
+		if item.meta.Full.Delta != nil {
+			item.deltaURL = assets[deltaName]
+		}
 	}
 	return item, nil
 }

@@ -18,6 +18,7 @@ PUBLIC_DOCS = {
     'docs/images/dashboard-light.png',
     'docs/installation.md',
     'docs/np1cc-auto-update.md',
+    'docs/update-acceptance.md',
     'docs/pics.md',
     'docs/plate-encounter-registration.md',
     'docs/plate-evaluation.md',

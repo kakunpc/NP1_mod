@@ -1,0 +1,113 @@
+package update
+
+import (
+	"archive/zip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestNewHandoff(t *testing.T) {
+	key, err := loadPublicKey(os.Getenv("CHECK_KEY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) []byte {
+		b, e := os.ReadFile(filepath.Join(os.Getenv("CHECK_RELEASE"), name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	m, e := verifyManifest(read(manifestName), read(sigName), key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if m.Version != handoffVersion || m.Full == nil {
+		t.Fatal("missing handoff payload")
+	}
+	if !fileMatches(filepath.Join(os.Getenv("CHECK_RELEASE"), fullName), m.Full.AssetSHA, m.Full.AssetSize) {
+		t.Fatal("invalid full fallback")
+	}
+	seen := make(map[string]bool)
+	bases := filepath.SplitList(os.Getenv("CHECK_BASES"))
+	for i, old := range append(bases, filepath.SplitList(os.Getenv("CHECK_FULL_BASES"))...) {
+		wantDelta := i < len(bases)
+		d := newTestDevice(t)
+		binary := filepath.Join(old, "artifacts/ncc/bin/ncc")
+		hash, err := fileHash(binary, maxBinary)
+		if err != nil || seen[hash] || !slices.Contains(m.From, hash) ||
+			wantDelta != (m.Full.Delta != nil && slices.Contains(m.Full.Delta.From, hash)) {
+			t.Fatal("invalid or duplicate update source", err)
+		}
+		seen[hash] = true
+		source := d.handoffSource()
+		var reuse []int
+		if wantDelta {
+			reuse = m.Full.Delta.Reuse
+		} else {
+			source = d.file("previous.ncc")
+			if err := copyPlateFile("../../../artifacts/ncc/bin/ncc", d.binary(), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := copyPlateFile(binary, source, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range reuse {
+			spec := m.Full.Files[i]
+			src := filepath.Join(old, "artifacts/ncc", spec.Path)
+			if spec.Path == "bin/ncc" {
+				src = "../../../artifacts/ncc/bin/ncc"
+			}
+			dest := d.fullDestinations(spec.Path, unitDir)[0]
+			if err := os.MkdirAll(filepath.Dir(dest.path), 0700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := copyPlateFile(src, dest.path, dest.mode); err != nil {
+				t.Fatal(err)
+			}
+
+		}
+		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName, fullURL: fullName}, d.handoffSource())
+		if d.handoffSource() != source || c.meta.Full.usingDelta != wantDelta || c.Size != c.meta.Full.AssetSize {
+			t.Fatal("unexpected archive selection")
+		}
+		archive := filepath.Join(os.Getenv("CHECK_RELEASE"), c.fullURL)
+		if !fileMatches(archive, c.meta.Full.AssetSHA, c.Size) {
+			t.Fatal("invalid archive digest")
+		}
+		z, e := zip.OpenReader(archive)
+		if e != nil {
+			t.Fatal(e)
+		}
+		files, err := d.verifyArchive(&z.Reader, c.meta.Full, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range m.Full.Files {
+			if strings.HasPrefix(spec.Path, "systemd/") {
+				if files[spec.Path] == nil {
+					t.Fatal("missing unit")
+				}
+				continue
+			}
+			for _, dest := range d.fullDestinations(spec.Path, unitDir) {
+				if err := os.MkdirAll(filepath.Dir(dest.path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.installMember(dest, files[spec.Path], spec, "", false); err != nil || !matchesDestination(dest, spec) {
+					t.Fatal(spec.Path, err)
+				}
+			}
+		}
+		z.Close()
+		t.Log(c.fullURL, "members", len(files), "target files", len(m.Full.Files))
+	}
+	if len(seen) != len(m.From) {
+		t.Fatal("not all signed sources were tested")
+	}
+}

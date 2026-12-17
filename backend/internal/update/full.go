@@ -26,7 +26,16 @@ func FullUpdateProgress() string {
 	return ""
 }
 
+type deltaManifest struct {
+	From  []string `json:"fromSha256"`
+	Size  int64    `json:"assetSize"`
+	SHA   string   `json:"assetSha256"`
+	Reuse []int    `json:"reuse"`
+}
+
 type fullManifest struct {
+	Delta      *deltaManifest `json:"delta,omitempty"`
+	usingDelta bool
 	AssetSize  int64           `json:"assetSize"`
 	AssetSHA   string          `json:"assetSha256"`
 	Detector   string          `json:"detectorSha256"`
@@ -112,6 +121,30 @@ func validFullManifest(m manifest) bool {
 			return false
 		}
 	}
+	if delta := p.Delta; delta != nil {
+		if delta.Size <= 0 || delta.Size >= p.AssetSize || !hashValid(delta.SHA) || len(delta.Reuse) == 0 {
+			return false
+		}
+		if len(delta.From) == 0 {
+			return false
+		}
+		for i, hash := range delta.From {
+			if !slices.Contains(m.From, hash) || i > 0 && hash <= delta.From[i-1] {
+				return false
+			}
+		}
+		last := -1
+		for _, i := range delta.Reuse {
+			if i <= last || i >= len(p.Files) {
+				return false
+			}
+			f := p.Files[i]
+			if strings.HasPrefix(f.Path, "systemd/") || f.Path == "plate/models/model-manifest.json" || f.Path == "bin/ncc" && m.Version != handoffVersion {
+				return false
+			}
+			last = i
+		}
+	}
 	return validFullTransition(p.Transition)
 }
 
@@ -137,6 +170,18 @@ func (e *spaceFailure) Error() string {
 		return "更新失敗：SDカードの空き容量が不足しました。空き容量を確保してください。"
 	case "internal-full":
 		return "更新失敗：内部ストレージの空き容量が不足しました。空き容量を確保してください。"
+	case "download-idle":
+		return "更新失敗：配備ファイルの受信が2分間進まなかったため中止しました。通信状態を確認して再試行してください。"
+	case "download-timeout":
+		return "更新失敗：配備ファイルの取得が制限時間の60分を超えました。より速い回線で再試行してください。"
+	case "download":
+		return "更新失敗：配備ファイルのダウンロードに失敗しました。通信状態を確認して再試行してください。"
+	case "archive-integrity":
+		return "更新失敗：取得した配備ファイルのサイズ、ハッシュまたはZIP形式が不正です。更新は適用していません。"
+	case "metadata":
+		return "更新失敗：公開されている更新情報または署名を確認できませんでした。"
+	case "apply":
+		return "更新失敗：配備の準備または動作確認に失敗しました。更新結果を確認してください。"
 	case "archive":
 		return "更新失敗：配備ファイルを取得・検証できませんでした。通信と保存先を確認してください。"
 	}
@@ -151,7 +196,7 @@ func readSpaceFailure(path, version string, legacy bool) *spaceFailure {
 		return nil
 	}
 	switch failure.Kind {
-	case "sd-full", "internal-full", "archive":
+	case "sd-full", "internal-full", "archive", "download-idle", "download-timeout", "download", "archive-integrity", "metadata", "apply":
 	case "":
 		if failure.Available < 0 || failure.Needed <= failure.Available || failure.Needed > 4<<30 || failure.ArchiveSize < 0 || failure.ArchiveSize > maxFull {
 			return nil

@@ -51,6 +51,7 @@ func main() {
 	radioRepairTrack := flag.String("radio-repair-track", "", "private measured recording-track export to supplement retained SD fixes")
 	updateKey := flag.String("update-key", "", "Ed25519 public key file for updater enrollment")
 	updateURL := flag.String("update-url", "", "internal updater fetch URL")
+	updateOffset := flag.Int64("update-offset", 0, "internal update resume offset")
 	updateLimit := flag.Int64("update-limit", 0, "internal updater fetch byte limit")
 	updateWiFi := flag.Bool("update-wifi", true, "bind internal updater fetch to the NP1 Wi-Fi interface")
 	updateTarget := flag.String("update-target", "", "signed package version for the full updater")
@@ -98,7 +99,7 @@ func main() {
 		case "update-key-check":
 			e = update.CheckKey(*updateKey)
 		case "update-fetch":
-			e = update.Fetch(ctx, *updateWiFi, *updateURL, *updateLimit, os.Stdout)
+			e = update.Fetch(ctx, *updateWiFi, *updateURL, *updateLimit, *updateOffset, os.Stdout)
 		case "update-full":
 			e = update.RunFull(ctx, *updateTarget, *updateLegacy)
 		}

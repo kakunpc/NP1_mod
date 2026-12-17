@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestSpaceReusesOnlyMatchingDestinations(t *testing.T) {
@@ -95,7 +97,7 @@ func TestSDArchiveStaysOnCardAndVerifiesContents(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("unchanged"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := openSDArchive(dir, 10); err == nil {
+	if f, err := openSDDirectory(dir); err == nil {
 		f.Close()
 		t.Fatal("ordinary directory was treated as an SD mount")
 	}
@@ -122,7 +124,7 @@ func TestSDArchiveStaysOnCardAndVerifiesContents(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var tmp *os.File
 			if mode != "internal" {
-				f, err := temporaryArchive(int(root.Fd()))
+				f, err := d.partial(root, true, item.meta.Full, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -139,7 +141,13 @@ func TestSDArchiveStaysOnCardAndVerifiesContents(t *testing.T) {
 				_, err := out.Write(payload)
 				return err
 			}
-			z, err := d.fetchFullArchive(context.Background(), item, true, tmp, fetch)
+			var z *fullArchive
+			var err error
+			if tmp != nil {
+				z, err = d.fetchFullArchive(context.Background(), item, true, root, tmp, true, fetch)
+			} else {
+				z, err = testInternalArchive(t, d, item, fetch)
+			}
 			if mode == "corrupt" || mode == "interrupted" {
 				if err == nil {
 					t.Fatal("invalid download accepted")
@@ -207,5 +215,80 @@ func TestCleanupAfterVerifiedFullUpdate(t *testing.T) {
 		if b, err := os.ReadFile(d.file(name)); err != nil || string(b) != name {
 			t.Fatal(name, err)
 		}
+	}
+}
+
+func TestFullArchiveTransferDeadline(t *testing.T) {
+	var payload bytes.Buffer
+	z := zip.NewWriter(&payload)
+	w, err := z.Create("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := payload.Bytes()
+	item := candidate{meta: manifest{Full: &fullManifest{AssetSize: int64(len(data)), AssetSHA: digest(data)}}}
+	for _, tc := range []struct {
+		name, kind, message string
+		minutes             int
+	}{
+		{"slow but active", "", "", 16},
+		{"stalled", "download-idle", "2分間", 3},
+		{"over budget", "download-timeout", "60分", 61},
+		{"connection error", "download", "通信状態", 0},
+		{"bad hash", "archive-integrity", "ハッシュ", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDevice(t)
+			path := filepath.Join(t.TempDir(), "failure")
+			synctest.Test(t, func(t *testing.T) {
+				fetch := func(ctx context.Context, _ bool, _ string, _ int64, out io.Writer) error {
+					if tc.kind == "download" {
+						return io.ErrUnexpectedEOF
+					}
+					if tc.kind == "archive-integrity" {
+						_, err := out.Write(make([]byte, len(data)))
+						return err
+					}
+					for i := 0; i < tc.minutes; i++ {
+						time.Sleep(time.Minute)
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						if tc.kind != "download-idle" {
+							if _, err := out.Write(data[i : i+1]); err != nil {
+								return err
+							}
+						}
+					}
+					_, err := out.Write(data[tc.minutes:])
+					return err
+				}
+				got, err := testInternalArchive(t, d, item, fetch)
+				if tc.kind == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					got.Close()
+					return
+				}
+				if got != nil || err == nil {
+					t.Fatal("failed transfer accepted")
+				}
+				recordSpaceFailure(path, "1.2.3", false, archiveFailure(err, false))
+				e := readSpaceFailure(path, "1.2.3", false)
+				if e == nil || e.Kind != tc.kind || !strings.Contains(e.Error(), tc.message) {
+					t.Fatalf("report: %+v cause: %v", e, err)
+				}
+				if _, err := os.Stat(d.file("candidate-full.zip")); !os.IsNotExist(err) {
+					t.Fatal("left partial download")
+				}
+			})
+		})
 	}
 }

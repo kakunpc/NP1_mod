@@ -70,20 +70,22 @@ func (d device) listen() (*net.UnixListener, error) {
 }
 
 func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return runFetchChild(ctx, wifiOnly, address, limit, out)
+}
+
+// The caller supplies the deadline. Full archives have their own transfer budget.
+func runFetchChild(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
 	if !validURL(address, false) || limit < 1 || limit > maxFull {
 		return errors.New("更新ファイルを取得できません")
 	}
-	timeout := 2 * time.Minute
-	if limit > maxPlate {
-		timeout = 12 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	bin, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, bin, "--mode", "update-fetch", "--update-url", address, "--update-limit", strconv.FormatInt(limit, 10), "--update-wifi="+strconv.FormatBool(wifiOnly))
+	offset, _ := ctx.Value(offsetKey{}).(int64)
+	cmd := exec.CommandContext(ctx, bin, "--mode", "update-fetch", "--update-offset", strconv.FormatInt(offset, 10), "--update-url", address, "--update-limit", strconv.FormatInt(limit, 10), "--update-wifi="+strconv.FormatBool(wifiOnly))
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 	if wifiOnly {
@@ -93,6 +95,12 @@ func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64,
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if strings.Contains(stderr.String(), errRangeUnsupported.Error()) {
+			return errRangeUnsupported
+		}
 		if strings.Contains(stderr.String(), errNoWiFi.Error()) {
 			return errNoWiFi
 		}
@@ -102,7 +110,7 @@ func fetchChild(ctx context.Context, wifiOnly bool, address string, limit int64,
 	return nil
 }
 
-func Fetch(ctx context.Context, wifiOnly bool, address string, limit int64, out io.Writer) error {
+func Fetch(ctx context.Context, wifiOnly bool, address string, limit, offset int64, out io.Writer) error {
 	if os.Geteuid() == 0 || limit < 1 || limit > maxFull {
 		return errors.New("invalid update fetch invocation")
 	}
@@ -131,7 +139,7 @@ func Fetch(ctx context.Context, wifiOnly bool, address string, limit int64, out 
 			return nil
 		},
 	}
-	err := downloadHTTP(ctx, client, address, limit, out)
+	err := downloadRange(ctx, client, address, limit, offset, out)
 	var networkErr net.Error
 	if errors.As(err, &networkErr) {
 		if wifiOnly {
