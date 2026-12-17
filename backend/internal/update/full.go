@@ -27,9 +27,10 @@ func FullUpdateProgress() string {
 }
 
 type deltaManifest struct {
-	Size  int64  `json:"assetSize"`
-	SHA   string `json:"assetSha256"`
-	Reuse []int  `json:"reuse"`
+	From  []string `json:"fromSha256"`
+	Size  int64    `json:"assetSize"`
+	SHA   string   `json:"assetSha256"`
+	Reuse []int    `json:"reuse"`
 }
 
 type fullManifest struct {
@@ -123,6 +124,14 @@ func validFullManifest(m manifest) bool {
 	if delta := p.Delta; delta != nil {
 		if delta.Size <= 0 || delta.Size >= p.AssetSize || !hashValid(delta.SHA) || len(delta.Reuse) == 0 {
 			return false
+		}
+		if len(delta.From) == 0 {
+			return false
+		}
+		for i, hash := range delta.From {
+			if !slices.Contains(m.From, hash) || i > 0 && hash <= delta.From[i-1] {
+				return false
+			}
 		}
 		last := -1
 		for _, i := range delta.Reuse {

@@ -123,7 +123,7 @@ func verifyManifest(raw, sig []byte, key ed25519.PublicKey) (manifest, error) {
 	// The signature covers both stages. Only the one compatibility release
 	// may use this field. Apply the normal full-package checks after decoding.
 	if m.Handoff != nil {
-		if m.Version != handoffVersion || m.Schema != 1 || m.Full != nil || m.BridgeFull != nil || m.Handoff.Transition != nil || m.Handoff.Delta == nil {
+		if m.Version != handoffVersion || m.Schema != 1 || m.Full != nil || m.BridgeFull != nil || m.Handoff.Transition != nil {
 			return manifest{}, errors.New("更新サービスの移行情報が不正です")
 		}
 		m.Full, m.Handoff = m.Handoff, nil
@@ -329,12 +329,9 @@ func releaseCandidate(ctx context.Context, fetch downloadFunc, key ed25519.Publi
 			item.Reason = "配備一式の更新ファイルが見つかりません"
 		}
 		item.Size = item.meta.Full.AssetSize
-		if delta := item.meta.Full.Delta; delta != nil {
+		// The full archive remains usable without the optional delta.
+		if item.meta.Full.Delta != nil {
 			item.deltaURL = assets[deltaName]
-			if item.deltaURL == "" {
-				item.Reason = "差分更新ファイルが見つかりません"
-			}
-			item.Size = delta.Size
 		}
 	}
 	return item, nil

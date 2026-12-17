@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -24,15 +25,38 @@ func TestNewHandoff(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if m.Version != handoffVersion || m.Full == nil || m.Full.Delta == nil {
+	if m.Version != handoffVersion || m.Full == nil {
 		t.Fatal("missing handoff payload")
 	}
 	if !fileMatches(filepath.Join(os.Getenv("CHECK_RELEASE"), fullName), m.Full.AssetSHA, m.Full.AssetSize) {
 		t.Fatal("invalid full fallback")
 	}
-	for _, old := range filepath.SplitList(os.Getenv("CHECK_BASES")) {
+	seen := make(map[string]bool)
+	bases := filepath.SplitList(os.Getenv("CHECK_BASES"))
+	for i, old := range append(bases, filepath.SplitList(os.Getenv("CHECK_FULL_BASES"))...) {
+		wantDelta := i < len(bases)
 		d := newTestDevice(t)
-		for _, i := range m.Full.Delta.Reuse {
+		binary := filepath.Join(old, "artifacts/ncc/bin/ncc")
+		hash, err := fileHash(binary, maxBinary)
+		if err != nil || seen[hash] || !slices.Contains(m.From, hash) ||
+			wantDelta != (m.Full.Delta != nil && slices.Contains(m.Full.Delta.From, hash)) {
+			t.Fatal("invalid or duplicate update source", err)
+		}
+		seen[hash] = true
+		source := d.handoffSource()
+		var reuse []int
+		if wantDelta {
+			reuse = m.Full.Delta.Reuse
+		} else {
+			source = d.file("previous.ncc")
+			if err := copyPlateFile("../../../artifacts/ncc/bin/ncc", d.binary(), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := copyPlateFile(binary, source, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range reuse {
 			spec := m.Full.Files[i]
 			src := filepath.Join(old, "artifacts/ncc", spec.Path)
 			if spec.Path == "bin/ncc" {
@@ -48,14 +72,15 @@ func TestNewHandoff(t *testing.T) {
 			}
 
 		}
-		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName, fullURL: fullName})
-		if !fileMatches(filepath.Join(os.Getenv("CHECK_RELEASE"), deltaName), c.meta.Full.AssetSHA, c.meta.Full.AssetSize) {
-			t.Fatal("delta digest")
+		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName, fullURL: fullName}, d.handoffSource())
+		if d.handoffSource() != source || c.meta.Full.usingDelta != wantDelta || c.Size != c.meta.Full.AssetSize {
+			t.Fatal("unexpected archive selection")
 		}
-		if !c.meta.Full.usingDelta {
-			t.Fatal("expected delta was not selected")
+		archive := filepath.Join(os.Getenv("CHECK_RELEASE"), c.fullURL)
+		if !fileMatches(archive, c.meta.Full.AssetSHA, c.Size) {
+			t.Fatal("invalid archive digest")
 		}
-		z, e := zip.OpenReader(os.Getenv("CHECK_RELEASE") + "/" + deltaName)
+		z, e := zip.OpenReader(archive)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -80,6 +105,9 @@ func TestNewHandoff(t *testing.T) {
 			}
 		}
 		z.Close()
-		t.Log("delta members", len(files), "target files", len(m.Full.Files))
+		t.Log(c.fullURL, "members", len(files), "target files", len(m.Full.Files))
+	}
+	if len(seen) != len(m.From) {
+		t.Fatal("not all signed sources were tested")
 	}
 }

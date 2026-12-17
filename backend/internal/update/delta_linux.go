@@ -3,21 +3,29 @@ package update
 import (
 	"archive/zip"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 )
 
 // The signed target always describes every file, including the files omitted
 // from the delta. Do not mutate a cached candidate or the signed fallback.
-func (d device) selectArchive(c candidate) candidate {
+func (d device) selectArchive(c candidate, source string) candidate {
 	p := c.meta.Full
-	if p == nil || p.Delta == nil || c.deltaURL == "" {
+	if p == nil {
+		return c
+	}
+	c.Size = p.AssetSize
+	if p.Delta == nil || c.deltaURL == "" {
+		return c
+	}
+	hash, err := fileHash(source, maxBinary)
+	if err != nil || !slices.Contains(p.Delta.From, hash) {
 		return c
 	}
 	for _, i := range p.Delta.Reuse {
 		spec := p.Files[i]
 		if !d.canReuse(spec) {
-			c.Size = p.AssetSize
 			return c
 		}
 	}
@@ -62,6 +70,12 @@ func (d device) installMember(dest fullDestination, entry *zip.File, spec fullFi
 	return nil
 }
 
+// Older launchers preserve the pre-update application, which can differ
+// from the updater. Only fall back to the updater when that copy is absent.
 func (d device) handoffSource() string {
+	previous := d.file("previous.ncc")
+	if _, err := os.Lstat(previous); !os.IsNotExist(err) {
+		return previous
+	}
 	return filepath.Join(d.base, "bin/ncc-updater")
 }

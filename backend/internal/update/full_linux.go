@@ -230,8 +230,6 @@ func RunFull(ctx context.Context, version string, legacy bool) error {
 	oldBinary := d.binary()
 	if legacy {
 		oldBinary = d.file("previous.ncc")
-		// 0.9.1 and 0.9.2 prune previous.ncc after a binary-only update.
-		// Their unchanged updater is a second copy of the signed source image.
 		if version == handoffVersion {
 			oldBinary = d.handoffSource()
 		}
@@ -552,15 +550,26 @@ func fullActiveUnits(ctx context.Context, packageFiles []fullFile) ([]string, er
 
 func (d device) saveFullBackup(m manifest, sourceBinary, units string, active []string) (fullTransaction, error) {
 	var previous string
-	if sourceBinary == d.handoffSource() {
-		runtime := "/run/np1-control-update/ncc-updater"
+	if m.Version == handoffVersion && sourceBinary != d.binary() {
 		old, err := fileHash(sourceBinary, maxBinary)
-		if err != nil || !slices.Contains(m.From, old) || !fileMatches(runtime, old, maxBinary) {
-			return fullTransaction{}, errors.New("移行元の更新サービスが一致しません")
+		if err != nil || !slices.Contains(m.From, old) {
+			return fullTransaction{}, errors.New("移行元の本体が一致しません")
+		}
+		runtime := "/run/np1-control-update/ncc-updater"
+		if !fileMatches(runtime, old, maxBinary) {
+			// Owner storage is noexec. Only execute a verified copy in /run.
+			runtime = filepath.Join(fullRun, "previous")
+			if err := copyBinary(sourceBinary, runtime, 0700); err != nil {
+				return fullTransaction{}, err
+			}
+			defer os.Remove(runtime)
+			if !fileMatches(runtime, old, maxBinary) {
+				return fullTransaction{}, errors.New("移行元の本体が一致しません")
+			}
 		}
 		previous, err = binaryVersion(context.Background(), runtime)
 		if err != nil || versionCompare(previous, m.Version) >= 0 {
-			return fullTransaction{}, errors.New("移行前の更新サービスを確認できません")
+			return fullTransaction{}, errors.New("移行前の本体の版を確認できません")
 		}
 	}
 	return d.saveBackupForVersion(m, sourceBinary, units, active, previous)
@@ -614,6 +623,9 @@ func (d device) saveBackupForVersion(m manifest, sourceBinary, units string, act
 					return txn, err
 				}
 				entry.Mode = old.Mode().Perm()
+				if dest.path == d.binary() && sourceBinary != d.binary() {
+					entry.Mode = 0755 // previous.ncc is stored with private permissions.
+				}
 			}
 			txn.Files = append(txn.Files, entry)
 		}
@@ -622,7 +634,7 @@ func (d device) saveBackupForVersion(m manifest, sourceBinary, units string, act
 	if err := copyPlateFile(d.file("state.json"), filepath.Join(backup, "state.json"), 0600); err != nil {
 		return txn, err
 	}
-	if sourceBinary == d.handoffSource() {
+	if previous != "" {
 		// The legacy installer already recorded the new version. Restore
 		// metadata for the actual previous executable on an interrupted switch.
 		var saved state
@@ -651,7 +663,7 @@ func (d device) applyFull(ctx context.Context, item candidate, s state, sourceBi
 			t.applySeconds = 90
 		}
 	}
-	item = d.selectArchive(item)
+	item = d.selectArchive(item, sourceBinary)
 	m = item.meta
 	zipFile, err := d.downloadFull(ctx, item, !s.Settings.Allow4G)
 	if err != nil {

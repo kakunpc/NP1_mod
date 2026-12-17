@@ -37,7 +37,12 @@ func deltaFixture(t *testing.T) (device, candidate, []byte) {
 	d := newTestDevice(t)
 	m, data := fullFixture(t)
 	m.Version = handoffVersion
-	delta := &deltaManifest{}
+	old := []byte("supported source")
+	if err := os.WriteFile(d.handoffSource(), old, 0755); err != nil {
+		t.Fatal(err)
+	}
+	m.From = []string{digest(old)}
+	delta := &deltaManifest{From: m.From}
 	var body bytes.Buffer
 	z := zip.NewWriter(&body)
 	for i, f := range m.Full.Files {
@@ -108,7 +113,7 @@ func TestSignedHandoffAndLocalReuse(t *testing.T) {
 	if _, err := verify(bad); err == nil {
 		t.Fatal("unexpected bridge version")
 	}
-	choice := d.selectArchive(c)
+	choice := d.selectArchive(c, d.handoffSource())
 	if choice.fullURL != deltaName || choice.Size != int64(len(data)) || c.meta.Full.usingDelta {
 		t.Fatal("invalid archive choice")
 	}
@@ -134,9 +139,49 @@ func TestSignedHandoffAndLocalReuse(t *testing.T) {
 	if _, err := d.verifyArchive(reader, choice.meta.Full, nil); err == nil {
 		t.Fatal("accepted changed base")
 	}
-	if d.selectArchive(c).fullURL != fullName {
+	if d.selectArchive(c, d.handoffSource()).fullURL != fullName {
 		t.Fatal("failed to fall back to full ZIP")
 	}
+}
+
+func TestFullOnlySourceAndMissingDelta(t *testing.T) {
+	d, c, _ := deltaFixture(t)
+	updater := d.handoffSource()
+	previous := d.file("previous.ncc")
+	old := []byte("earlier application")
+	c.meta.From = append(c.meta.From, digest(old))
+	if err := os.WriteFile(previous, old, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Even an identical deployment and a delta-capable updater do not
+	// authorize a delta for this application.
+	if d.handoffSource() != previous || !validFullManifest(c.meta) {
+		t.Fatal("lost legacy source")
+	}
+	checkFull := func(c candidate, source string) {
+		t.Helper()
+		choice := d.selectArchive(c, source)
+		if choice.fullURL != fullName || choice.Size != c.meta.Full.AssetSize || choice.meta.Full.usingDelta {
+			t.Fatal("full fallback required")
+		}
+	}
+	checkFull(c, d.handoffSource())
+	c.deltaURL = ""
+	checkFull(c, updater)
+	delta := c.meta.Full.Delta
+	for _, hashes := range [][]string{nil, {digest([]byte("unknown"))}, {delta.From[0], delta.From[0]}} {
+		bad := *delta
+		bad.From = hashes
+		c.meta.Full.Delta = &bad
+		if validFullManifest(c.meta) {
+			t.Fatal("invalid delta source list accepted")
+		}
+	}
+	c.meta.Full.Delta = nil
+	if !validFullManifest(c.meta) {
+		t.Fatal("full-only payload rejected")
+	}
+	checkFull(c, updater)
 }
 
 type rangeTransport func(*http.Request) (*http.Response, error)
@@ -147,7 +192,7 @@ func TestArchiveResumeAndRangeValidation(t *testing.T) {
 	for _, status := range []int{206, 200, 416, 503} {
 		for _, wrong := range []bool{false, true} {
 			d, c, data := deltaFixture(t)
-			c = d.selectArchive(c)
+			c = d.selectArchive(c, d.handoffSource())
 			c.fullURL = "https://github.com/example/test/releases/download/v0.9.3/" + deltaName
 			synctest.Test(t, func(t *testing.T) {
 				var offsets []int64
@@ -208,7 +253,7 @@ func TestPartialAfterWorkerRestart(t *testing.T) {
 	for _, card := range []bool{false, true} {
 		for _, badPrefix := range []bool{false, true} {
 			d, c, data := deltaFixture(t)
-			c = d.selectArchive(c)
+			c = d.selectArchive(c, d.handoffSource())
 			directory := d.file(".")
 			if card {
 				directory = t.TempDir()
@@ -277,7 +322,7 @@ func TestPartialAfterWorkerRestart(t *testing.T) {
 
 func TestPartialIdentityAndSpace(t *testing.T) {
 	d, c, data := deltaFixture(t)
-	c = d.selectArchive(c)
+	c = d.selectArchive(c, d.handoffSource())
 	dir, err := os.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -309,6 +354,14 @@ func TestPartialIdentityAndSpace(t *testing.T) {
 }
 
 func TestRecoverInterruptedHandoff(t *testing.T) {
+	for _, previous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous=%t", previous), func(t *testing.T) {
+			testRecoverInterruptedHandoff(t, previous)
+		})
+	}
+}
+
+func testRecoverInterruptedHandoff(t *testing.T, previous bool) {
 	d, c, _ := deltaFixture(t)
 	units := t.TempDir()
 	fake := t.TempDir()
@@ -316,17 +369,25 @@ func TestRecoverInterruptedHandoff(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fake, "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	prev := []byte("old verified updater and original executable")
-	if err := os.WriteFile(d.handoffSource(), prev, 0755); err != nil {
+	updater := d.handoffSource()
+	prev := []byte("old verified updater")
+	if err := os.WriteFile(updater, prev, 0755); err != nil {
 		t.Fatal(err)
+	}
+	app, version := prev, "0.9.1"
+	if previous {
+		app, version = []byte("separate previous application"), "0.8.7"
+		if err := os.WriteFile(d.file("previous.ncc"), app, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := durableJSON(d.file("state.json"), state{Current: handoffVersion, Highest: handoffVersion, Settings: settings{Mode: modeCheck, Allow4G: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.saveBackupForVersion(c.meta, d.handoffSource(), units, nil, "0.9.1"); err != nil {
+	if _, err := d.saveBackupForVersion(c.meta, d.handoffSource(), units, nil, version); err != nil {
 		t.Fatal(err)
 	}
-	for _, dest := range []string{d.handoffSource(), d.binary()} {
+	for _, dest := range []string{updater, d.binary()} {
 		if err := durableFile(dest, 0755, func(w io.Writer) error { _, err := w.Write([]byte("interrupted")); return err }); err != nil {
 			t.Fatal(err)
 		}
@@ -336,11 +397,12 @@ func TestRecoverInterruptedHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	var s state
-	if err := readJSON(d.file("state.json"), &s); err != nil || s.Current != "0.9.1" || s.Highest != "0.9.1" || !s.Settings.Allow4G || s.Result != "recovered" {
+	if err := readJSON(d.file("state.json"), &s); err != nil || s.Current != version || s.Highest != version || !s.Settings.Allow4G || s.Result != "recovered" {
 		t.Fatal(err, s)
 	}
-	for _, p := range []string{d.handoffSource(), d.binary()} {
-		if !fileMatches(p, digest(prev), maxBinary) {
+	for p, want := range map[string][]byte{updater: prev, d.binary(): app} {
+		info, err := os.Stat(p)
+		if err != nil || info.Mode().Perm() != 0755 || !fileMatches(p, digest(want), maxBinary) {
 			t.Fatal("binary rollback failed")
 		}
 	}

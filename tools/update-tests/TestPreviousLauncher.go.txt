@@ -21,7 +21,7 @@ func TestPreviousLauncher(t *testing.T) {
 	}
 	repo := "owner/example"
 	r := githubRelease{Tag: "v0.9.3"}
-	for _, s := range []string{manifestName, sigName, assetName, fullName, "np1cc-update-delta.zip"} {
+	for _, s := range []string{manifestName, sigName, assetName, "np1cc-update-full.zip", "np1cc-update-delta.zip"} {
 		r.Assets = append(r.Assets, releaseAsset{Name: s, URL: "https://github.com/" + repo + "/releases/download/" + r.Tag + "/" + s})
 	}
 	fetch := func(ctx context.Context, wifi bool, url string, limit int64, w io.Writer) error {
@@ -41,7 +41,7 @@ func TestPreviousLauncher(t *testing.T) {
 		return e
 	}
 	c, e := releaseCandidate(context.Background(), fetch, key, repo, true, r)
-	if e != nil || c.Reason != "" || c.meta.Full != nil || c.meta.Plate != nil || c.Version != "0.9.3" {
+	if e != nil || c.Reason != "" || c.Size != c.meta.AssetSize || c.Version != "0.9.3" {
 		t.Fatal(e, c.Reason)
 	}
 	old, err := fileHash("../../../artifacts/ncc/bin/ncc", maxBinary)
@@ -51,7 +51,7 @@ func TestPreviousLauncher(t *testing.T) {
 	if err = d.stage(context.Background(), fetch, true, c); err != nil {
 		t.Fatal(err)
 	}
-	if !fileMatches(d.file("candidate.ncc"), c.meta.BinarySHA, maxBinary) {
+	if got, err := fileHash(d.file("candidate.ncc"), maxBinary); err != nil || got != c.meta.BinarySHA {
 		t.Fatal("staged bytes")
 	}
 	t.Log(Version, c.Version, c.Size)

@@ -376,7 +376,7 @@ func (d *daemon) runJob(ctx context.Context, action, version string, next *state
 			}
 		}
 		if item.Reason == "" && item.meta.Full != nil && item.meta.Full.Delta != nil {
-			item.Size = d.dev.selectArchive(item).Size
+			item.Size = d.dev.selectArchive(item, d.dev.binary()).Size
 		}
 		if next.Latest == nil || next.Latest.Reason != "" && item.Reason == "" {
 			next.Latest = &item

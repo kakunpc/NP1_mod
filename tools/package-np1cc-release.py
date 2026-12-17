@@ -92,6 +92,8 @@ def full_update(bundle: Path, output: Path, staged: list[tuple[PurePosixPath, Pa
 
 def delta_update(bundle: Path, output: Path, full: dict, bases: list[Path], handoff: bool) -> dict | None:
     """Keep a full fallback. Only omit payloads which every supplied base can reuse."""
+    if not bases:
+        return None
     reuse = []
     for i, spec in enumerate(full['files']):
         name = spec['path']
@@ -100,8 +102,6 @@ def delta_update(bundle: Path, output: Path, full: dict, bases: list[Path], hand
         if name == 'bin/ncc':
             if handoff:  # The legacy installer has already installed this signed binary.
                 reuse.append(i)
-            continue
-        if not bases:
             continue
         paths = [old.parent.parent / name for old in bases]
         if all(p.is_file() and p.stat().st_size == spec['size'] and sha(p.read_bytes()) == spec['sha256'] for p in paths):
@@ -181,6 +181,8 @@ def main() -> None:
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--from-binary', type=Path, action='append', default=[],
                         help='Installed ncc binary tested for Web/broker/worker and state compatibility (repeatable)')
+    parser.add_argument('--full-from-binary', type=Path, action='append', default=[],
+                        help='Additional tested source allowed only the full deployment ZIP (repeatable)')
     parser.add_argument('--update-only', action='store_true', help='Skip the full installation ZIP')
     scopes = parser.add_mutually_exclusive_group()
     scopes.add_argument('--plate-from-ref', help='Git ref used to identify changed recognition models')
@@ -191,8 +193,11 @@ def main() -> None:
     args = parser.parse_args()
     if (args.include_detector or args.full_transition or args.next_signing_key) and not args.full_update:
         parser.error('detector replacement and transitions require --full-update')
-    if (args.update_only or args.plate_from_ref or args.full_update) and not args.from_binary:
-        parser.error('an update requires at least one --from-binary')
+    sources = args.from_binary + args.full_from_binary
+    if args.full_from_binary and not args.full_update:
+        parser.error('--full-from-binary requires --full-update')
+    if (args.update_only or args.plate_from_ref or args.full_update) and not sources:
+        parser.error('an update requires at least one --from-binary or --full-from-binary')
     key = serialization.load_pem_private_key(args.key.read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         parser.error('expected an Ed25519 signing key')
@@ -202,7 +207,7 @@ def main() -> None:
     # companion field, which only the matching new broker may interpret.
     handoff = version == '0.9.3'
     bridge = version == '0.9.1' or handoff
-    if bridge and args.from_binary and (not args.full_update or args.full_transition or args.next_signing_key):
+    if bridge and sources and (not args.full_update or args.full_transition or args.next_signing_key):
         parser.error(f'{version} requires --full-update without transitions')
     if not re.fullmatch(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', version) or not re.search(rf'\bVersion\s*=\s*"{re.escape(version)}"', source):
         parser.error('frontend and backend release versions differ')
@@ -229,16 +234,22 @@ def main() -> None:
             'schema': 1, 'version': version, 'target': 'linux/arm64', 'asset': name,
             'size': archive.stat().st_size, 'sha256': sha(archive.read_bytes()),
         }, key)
-    if not args.from_binary:
+    if not sources:
         print(f'NP1CC v{version} bootstrap package created')
         return
     compatible = set()
-    for old in args.from_binary:
+    delta_sources = set()
+    for old in sources:
         previous = old.read_bytes()
         needs_legacy_contract = not args.full_update or bridge
         if previous == binary or needs_legacy_contract and any(value.encode('ascii') not in previous for value in contract.values()):
             parser.error(f'update base must be an earlier NCC build with the same recorder contract: {old.name}')
-        compatible.add(sha(previous))
+        digest = sha(previous)
+        if digest in compatible:
+            parser.error('duplicate update base; specify each binary in only one source group')
+        compatible.add(digest)
+        if old in args.from_binary:
+            delta_sources.add(digest)
     drive_rec = json.loads((ROOT / 'artifacts/recorder-hook/build-info.json').read_text(encoding='utf-8'))
     asset = 'np1cc-update-linux-arm64.gz'
     compressed = gzip.compress(binary, compresslevel=6, mtime=0)
@@ -276,8 +287,9 @@ def main() -> None:
         if handoff or not bridge:
             delta = delta_update(bundle, args.out, manifest['full'], args.from_binary, handoff)
             if delta:
+                delta['fromSha256'] = sorted(delta_sources)
                 manifest['full']['delta'] = delta
-            if handoff and (not delta or delta['assetSize'] > 32 << 20):
+            if handoff and args.from_binary and (not delta or delta['assetSize'] > 32 << 20):
                 parser.error('0.9.3 requires a small signed companion delta and complete base bundles')
         if bridge:
             manifest['handoffFull' if handoff else 'bridgeFull'] = manifest.pop('full')

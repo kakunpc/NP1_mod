@@ -87,7 +87,7 @@ func (d device) bootFull(ctx context.Context) error {
 		return errors.New("起動時の更新元構成が変わりました")
 	}
 	if plan.Delta {
-		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName})
+		c := d.selectArchive(candidate{meta: m, deltaURL: deltaName}, d.binary())
 		if !c.meta.Full.usingDelta {
 			return errors.New("起動時に差分更新の再利用元が変わりました")
 		}
