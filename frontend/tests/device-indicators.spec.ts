@@ -26,6 +26,17 @@ for (const [width, layout] of [[320, 'top'], [390, 'top'], [861, 'top'], [1280, 
     }
     await expect(page.getByRole('button', {name:'状態を更新', exact:true})).toBeInViewport()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    await page.goto('/#system/settings')
+    const toggle = page.getByRole('switch', {name:'録画・LTE・Wi-Fi・APのアイコンを表示'})
+    await expect(toggle).toBeChecked()
+    await toggle.uncheck()
+    await expect(icons).toHaveCount(0)
+    await page.reload()
+    await expect(toggle).not.toBeChecked()
+    await expect(icons).toHaveCount(0)
+    await toggle.check()
+    await expect(icons).toBeVisible()
+    await page.goto('/#wifi')
     if (width === 1280) {
       summary.wifi = observation({wpa_state:'DISCONNECTED', signalDBm:-58})
       summary.hotspot = observation({enabled:false})

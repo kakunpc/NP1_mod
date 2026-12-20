@@ -11,3 +11,4 @@ function stored<T extends string>(key:string,allowed:readonly T[],fallback:T):Re
 }
 export const navLayout=stored<NavLayout>('ncc.nav',['top','side'],'top')
 export const dashboardMode=stored<DashboardMode>('ncc.dashboard',['overview','detail'],'overview')
+export const indicatorVisibility=stored<'on'|'off'>('ncc.indicators',['on','off'],'on')
