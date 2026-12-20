@@ -108,13 +108,21 @@ func (o *Observer) Get() map[string]model.Observation {
 	} else {
 		m["routes"] = model.Missing("ip route", "経路未取得")
 	}
-	// Read-only STATUS on the vendor-owned control socket. Never start another supplicant.
+	// Read-only STATUS and SIGNAL_POLL on the vendor-owned control socket. Never start another supplicant.
 	if v, e := VendorStatus(); e == nil {
-		safe := map[string]string{}
+		safe := map[string]any{}
 		for _, l := range strings.Split(v, "\n") {
 			k, val, ok := strings.Cut(l, "=")
 			if ok && (k == "wpa_state" || k == "freq" || k == "ip_address" || k == "key_mgmt" || k == "ssid") {
 				safe[k] = val
+			}
+		}
+		if safe["wpa_state"] == "COMPLETED" {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			raw, err := vendorWPAContext(ctx, "SIGNAL_POLL")
+			cancel()
+			if dbm, ok := wifiRSSI(raw); err == nil && ok {
+				safe["signalDBm"] = dbm
 			}
 		}
 		m["wifi"] = model.Value("vendor wpa_cli STATUS", safe)
@@ -211,4 +219,15 @@ func CameraPath(source string) (string, error) {
 		return "", fmt.Errorf("invalid camera")
 	}
 	return "/tmp/application/imagerecog/imagedata/" + name + "/imagedata/value", nil
+}
+
+// A missing or unsupported SIGNAL_POLL must not hide a valid association.
+func wifiRSSI(reply string) (int, bool) {
+	for _, line := range strings.Split(reply, "\n") {
+		if value, ok := strings.CutPrefix(line, "RSSI="); ok {
+			dbm, err := strconv.Atoi(strings.TrimSpace(value))
+			return dbm, err == nil && dbm >= -127 && dbm < 0
+		}
+	}
+	return 0, false
 }
