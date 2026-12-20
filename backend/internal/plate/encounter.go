@@ -28,96 +28,22 @@ func encounterFieldsAgree(a, b Reading) bool {
 		(a.Kana == "" || b.Kana == "" || a.Kana == b.Kana)
 }
 
-// Both inputs have passed the sensor and registration gates. Sightings are
-// detector frames, not independent OCR votes. Use them to establish presence.
-func followsRecordedTrack(prior, next Record) bool {
-	gap := next.FirstSeen.Sub(prior.LastSeen)
-	n := len(next.Reading.Number)
-	if n < 3 || prior.Reading.Number != next.Reading.Number || gap <= 0 || gap > encounterGap ||
-		prior.Sightings < 8 || prior.LastSeen.Sub(prior.FirstSeen) < 4*time.Second ||
-		next.Sightings < 2 || min(prior.Reading.Confidence, next.Reading.Confidence) < .72 ||
-		max(prior.Reading.Confidence, next.Reading.Confidence) < .84 || !encounterFieldsAgree(prior.Reading, next.Reading) {
-		return false
-	}
-	a, b := prior.Box, next.Box
-	if min(a[2], a[3], b[2], b[3]) <= 0 || max(a[2], b[2]) > 2*min(a[2], b[2]) {
-		return false
-	}
-	ax, ay := float64(2*a[0]+a[2])/2, float64(2*a[1]+a[3])/2
-	bx, by := float64(2*b[0]+b[2])/2, float64(2*b[1]+b[3])/2
-	// Stable lead car before the interruption. A plate low in the cabin
-	// or one passing at the edge provides no such continuity evidence.
-	if math.Abs(ax-960) > 320 || ay < 355 || ay > 745 || math.Abs(by-ay) > 90 {
-		return false
-	}
-	dx := math.Abs(bx - ax)
-	if gap <= 30*time.Second && n == 4 {
-		// A lane change can move a plate horizontally while keeping its
-		// scale and row. A larger jump requires sustained prior observation.
-		return dx <= 180 || (dx <= 480 && math.Abs(by-ay) <= 40 &&
-			prior.Sightings >= 20 && prior.Reading.Confidence >= .90 && next.Reading.Confidence >= .82 &&
-			max(a[2], b[2])*4 <= min(a[2], b[2])*5)
-	}
-	if dx > 125 || math.Abs(bx-960) > 320 {
-		return false
-	}
-	if n == 3 {
-		// A shorter number is common: require a very clear read on one side
-		// and a nearly identical forward position over a shorter gap.
-		return gap <= 90*time.Second && dx <= 75 && math.Abs(ay-by) <= 45 &&
-			prior.Sightings >= 12 && next.Sightings >= 3 &&
-			max(prior.Reading.Confidence, next.Reading.Confidence) >= .94
-	}
-	return prior.Sightings >= 16 && next.Sightings >= 3 && prior.LastSeen.Sub(prior.FirstSeen) >= 8*time.Second
-}
+// sameVehicleGap bounds how long a plate may go unseen and still continue
+// the same encounter. Within a minute, the same serial on a different car is
+// rare, while the same car often drops out of view behind traffic or glare.
+const sameVehicleGap = 60 * time.Second
 
-// A short serial in a row of parked cars is weak on its own. A crossing
-// vehicle can nevertheless observe the same row from several angles. Require
-// two distinct long serials in the same scene, including one continuously
-// tracked neighbor on the same side of the candidate across the interruption.
-func (s *Store) followsInVehicleRow(a, b Record) bool {
-	n := len(a.Reading.Number)
+// followsSameSerial joins an encounter when the same serial of three or more
+// digits returns within sameVehicleGap and no optional field disagrees.
+func followsSameSerial(a, b Record) bool {
 	gap := b.FirstSeen.Sub(a.LastSeen)
-	if n < 2 || n > 3 || a.Reading.Number != b.Reading.Number || gap <= 0 || gap > 12*time.Second ||
-		min(a.Reading.Confidence, b.Reading.Confidence) < .82 || min(a.Sightings, b.Sightings) < 2 ||
-		!encounterFieldsAgree(a.Reading, b.Reading) {
-		return false
-	}
-	ab, bb := a.Box, b.Box
-	ax, ay := ab[0]+ab[2]/2, ab[1]+ab[3]/2
-	bx, by := bb[0]+bb[2]/2, bb[1]+bb[3]/2
-	if min(ab[2], bb[2]) < 32 || min(ab[3], bb[3]) < 15 || max(ab[2], bb[2]) > 2*min(ab[2], bb[2]) ||
-		min(ax, bx) < 240 || max(ax, bx) > 1680 || min(ay, by) < 380 || max(ay, by) > 720 ||
-		math.Abs(float64(ax-bx)) > 480 || math.Abs(float64(ay-by)) > 65 {
-		return false
-	}
-	var firstNeighbor string
-	otherNeighbor, spansGap := false, false
-	for _, r := range s.open {
-		if len(r.Reading.Number) != 4 || r.Reading.Confidence < .80 || r.Sightings < 5 ||
-			r.FirstSeen.After(b.FirstSeen) || r.LastSeen.Before(a.LastSeen) {
-			continue
-		}
-		x, y := r.Box[0]+r.Box[2]/2, r.Box[1]+r.Box[3]/2
-		if r.Box[2] < 32 || r.Box[3] < 15 || math.Abs(float64(y-ay)) > 72 || math.Abs(float64(y-by)) > 72 ||
-			(x-ax)*(x-bx) <= 0 || min(math.Abs(float64(x-ax)), math.Abs(float64(x-bx))) < 80 {
-			continue
-		}
-		if firstNeighbor == "" {
-			firstNeighbor = r.Reading.Number
-		} else if r.Reading.Number != firstNeighbor {
-			otherNeighbor = true
-		}
-		spansGap = spansGap || !r.FirstSeen.After(a.LastSeen) && !r.LastSeen.Before(b.FirstSeen)
-		if otherNeighbor && spansGap {
-			return true
-		}
-	}
-	return false
+	return len(b.Reading.Number) >= 3 && a.Reading.Number == b.Reading.Number &&
+		gap > 0 && gap <= sameVehicleGap && encounterFieldsAgree(a.Reading, b.Reading)
 }
 
-// followsFastFragment joins the short track IDs produced when a nearby plate
-// crosses the frame faster than geometry-only assignment can follow it. The
+// followsFastFragment recognizes, in history written by older versions, the
+// short track IDs produced when a nearby plate crosses the frame faster than
+// geometry-only assignment can follow it. Only that repair uses it. The
 // serial alone is not sufficient: time, row, scale and physically possible
 // motion must all agree, and at least one side must actually be a short
 // fragment. Simultaneous identical serials therefore remain separate.
@@ -147,7 +73,7 @@ func (s *Store) follows(a, b Record) bool {
 	if _, edited := s.edits[a.ID]; edited {
 		return false
 	}
-	return followsFastFragment(a, b) || followsRecordedTrack(a, b) || s.followsInVehicleRow(a, b)
+	return followsSameSerial(a, b)
 }
 
 // repairFastFragmentEncounters upgrades records written by an older process
