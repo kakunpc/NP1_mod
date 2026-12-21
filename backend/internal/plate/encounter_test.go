@@ -24,7 +24,7 @@ func TestRegisterFollowingAcrossMidnightAndRestart(t *testing.T) {
 		t.Fatalf("first: %+v %v", o, e)
 	}
 	store = NewStoreWithExternalImages(dir, images)
-	b := leadDetection("pt-session-40-0", first.Add(80*time.Second), 3*time.Second, 8, Reading{Kana: "ら", Number: "1234", Confidence: .87})
+	b := leadDetection("pt-session-40-0", first.Add(60*time.Second), 3*time.Second, 8, Reading{Kana: "ら", Number: "1234", Confidence: .87})
 	image := func(id string) ([]byte, error) {
 		if id != b.Frame {
 			t.Fatalf("unexpected frame %s", id)
@@ -77,18 +77,22 @@ func TestRegisteredEncounterSeparation(t *testing.T) {
 		adjust   func(a, b *Detection)
 		wantJoin bool
 	}{
+		// Position, size and the number of sightings do not decide a join.
 		{"brief lane change", func(a, b *Detection) { b.Box[0] -= 440 }, true},
+		{"three-digit serial at another position", func(a, b *Detection) { a.Reading.Number = "531"; b.Reading.Number = "531"; b.Box[0] -= 420 }, true},
+		{"different size on another row", func(a, b *Detection) { b.Box[1] += 150; b.Box[2] *= 3 }, true},
+		{"one new observation", func(a, b *Detection) { b.Track.Frames = 1; b.Track.Support = 1 }, true},
+		{"one minute later", func(a, b *Detection) {
+			b.At = a.Track.LastSeen.Add(time.Minute)
+			b.Track.LastSeen = b.At.Add(2 * time.Second)
+		}, true},
 		{"overlapping tracks", func(a, b *Detection) { b.At = a.At.Add(time.Second) }, false},
-		{"fifteen minutes later", func(a, b *Detection) {
-			b.At = a.Track.LastSeen.Add(15 * time.Minute)
+		{"just over one minute later", func(a, b *Detection) {
+			b.At = a.Track.LastSeen.Add(time.Minute + time.Second)
 			b.Track.LastSeen = b.At.Add(2 * time.Second)
 		}, false},
 		{"confirmed region differs", func(a, b *Detection) { a.Reading.Region = "札幌"; b.Reading.Region = "横浜" }, false},
-		{"unusable representative box", func(a, b *Detection) { b.Box[3] = 0 }, false},
-		{"large lateral jump with a short number", func(a, b *Detection) { a.Reading.Number = "531"; b.Reading.Number = "531"; b.Box[0] -= 420 }, false},
-		{"two different sizes", func(a, b *Detection) { b.Box[2] *= 3 }, false},
-		{"same serial on another row", func(a, b *Detection) { b.Box[1] += 150 }, false},
-		{"one new observation", func(a, b *Detection) { b.Track.Frames = 1; b.Track.Support = 1 }, false},
+		{"two-digit serial", func(a, b *Detection) { a.Reading.Number = "35"; b.Reading.Number = "35" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewStore(t.TempDir())
@@ -241,17 +245,18 @@ func TestRegisteredEncounterHandlesCorrectionsAndAppendRetry(t *testing.T) {
 		t.Fatalf("%+v %v", rows, e)
 	}
 }
-func TestRegisteredEncounterCanJoinAfterStrongerUpdate(t *testing.T) {
+func TestRegisteredEncounterKeepsItsRootAcrossUpdates(t *testing.T) {
 	s := NewStore(t.TempDir())
 	at := time.Now()
 	settings := DefaultSettings()
 	a := leadDetection("pt-old-10-0", at, 12*time.Second, 24, Reading{Number: "1234", Confidence: .97})
 	b := leadDetection("pt-new-45-0", a.Track.LastSeen.Add(5*time.Second), time.Second, 1, a.Reading)
 	b.Track.Support = 1
-	for _, d := range []Detection{a, b} {
-		if o, e := s.Ingest(d, settings, nil); e != nil || !o.New {
-			t.Fatalf("%+v %v", o, e)
-		}
+	if o, e := s.Ingest(a, settings, nil); e != nil || !o.New {
+		t.Fatalf("%+v %v", o, e)
+	}
+	if o, e := s.Ingest(b, settings, nil); e != nil || o.New || o.Record.ID != a.Track.ID {
+		t.Fatalf("join %+v %v", o, e)
 	}
 	b.Track.Frames = 5
 	b.Track.Support = 3
@@ -281,46 +286,5 @@ func TestOrphanedEncounterMemberRemainsVisible(t *testing.T) {
 	rows, e := s.ListAll(Query{From: Day(at), To: Day(at)})
 	if e != nil || len(rows) != 1 || rows[0].ID != r.ID {
 		t.Fatalf("orphan %+v %v", rows, e)
-	}
-}
-func TestShortSerialNeedsTwoIndependentNeighborsAcrossGap(t *testing.T) {
-	at := time.Now()
-	a := Record{ID: "pt-run-22-0", FirstSeen: at, LastSeen: at.Add(time.Second), Sightings: 3, Box: [4]int{780, 550, 65, 35}, Reading: Reading{Number: "35", Confidence: .88}}
-	b := a
-	b.ID = "pt-run-80-0"
-	b.FirstSeen = a.LastSeen.Add(8 * time.Second)
-	b.LastSeen = b.FirstSeen.Add(time.Second)
-	b.Box[0] = 360
-	host := Record{ID: "pt-run-21-1", FirstSeen: at, LastSeen: b.LastSeen, Sightings: 18, Box: [4]int{1050, 555, 60, 35}, Reading: Reading{Number: "5821", Confidence: .94}}
-	neighbor := host
-	neighbor.ID = "pt-run-27-2"
-	neighbor.Reading.Number = "7256"
-	neighbor.Box[0] = 1250
-	neighbor.FirstSeen = at.Add(4 * time.Second)
-	for _, tc := range []struct {
-		name   string
-		modify func(a, b, h, n *Record)
-		want   bool
-	}{
-		{"stable neighbors", func(a, b, h, n *Record) {}, true},
-		{"neighbor tracked twice", func(a, b, h, n *Record) { n.Reading.Number = h.Reading.Number }, false},
-		{"no neighbor spans the gap", func(a, b, h, n *Record) { h.LastSeen = b.FirstSeen.Add(-time.Second) }, false},
-		{"crossed the neighbor", func(a, b, h, n *Record) { b.Box[0] = 1120 }, false},
-		{"other lane", func(a, b, h, n *Record) { n.Box[1] += 130 }, false},
-		{"inconsistent metadata", func(a, b, h, n *Record) { a.Reading.Region = "秋田"; b.Reading.Region = "山形" }, false},
-		{"weak short number", func(a, b, h, n *Record) { b.Reading.Confidence = .7 }, false},
-		{"same frame", func(a, b, h, n *Record) { b.FirstSeen = a.LastSeen }, false},
-		{"too long", func(a, b, h, n *Record) { b.FirstSeen = a.LastSeen.Add(30 * time.Second); h.LastSeen = b.FirstSeen }, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, b, h, n := a, b, host, neighbor
-			tc.modify(&a, &b, &h, &n)
-			s := NewStore(t.TempDir())
-			s.open[h.ID] = &h
-			s.open[n.ID] = &n
-			if got := s.followsInVehicleRow(a, b); got != tc.want {
-				t.Fatalf("join=%v", got)
-			}
-		})
 	}
 }
