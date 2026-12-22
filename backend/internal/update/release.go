@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	Version        = "0.9.3"
+	Version        = "0.10.0"
 	bridgeVersion  = "0.9.1"
 	handoffVersion = "0.9.3"
 	deltaName      = "np1cc-update-delta.zip"
