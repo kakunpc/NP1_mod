@@ -31,10 +31,17 @@ func appliedProfile1(v apnFile) bool {
 		len(v.Profiles) == 2 && v.Profiles[0].Enabled && !v.Profiles[1].Enabled
 }
 
+// Only a supervisor-initiated fallback owns an automatic cellular session.
+// An owner-disabled STA, a Wi-Fi probe and setup are not fallback signals.
+func wantsCellularCM(mode string, staOn, setup bool, state UplinkState) bool {
+	return !staOn && !setup && (mode == UplinkModeCellular ||
+		mode == UplinkModeAuto && state.AutoOffAt != nil && state.ProbeUntil == nil)
+}
+
 // The supervisor already holds the uplink lock. Keep the APN read lock
 // through Start so an editor transaction cannot race the decision.
-func (m *cellularManager) tick(ctx context.Context, mode string, now time.Time) {
-	if mode != UplinkModeCellular || !APNFieldReady() {
+func (m *cellularManager) tick(ctx context.Context, wanted bool, now time.Time) {
+	if !wanted || !APNFieldReady() {
 		m.stop()
 		return
 	}

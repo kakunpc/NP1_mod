@@ -80,7 +80,7 @@ func TestCMChild(t *testing.T) {
 		t.Fatal("duplicate child")
 	}
 	done := m.done
-	m.tick(t.Context(), UplinkModeWiFi, now)
+	m.tick(t.Context(), wantsCellularCM(UplinkModeWiFi, false, false, UplinkState{}), now)
 	select {
 	case <-done:
 	default:
@@ -97,5 +97,35 @@ func TestCMStockOwnerDoesNotConsumeAttempts(t *testing.T) {
 	}
 	if m.attempts != 0 || m.cancel != nil {
 		t.Fatal("stock owner treated as a child or failure")
+	}
+}
+
+func TestCMFollowsAutomaticFallbackAndWiFiProbe(t *testing.T) {
+	now := time.Now()
+	in := UplinkInputs{Now: now, STAOn: true, Enabled: true}
+	_, _, state := DecideUplink(in, UplinkState{})
+	in.Now = now.Add(uplinkOffAfter + time.Second)
+	action, _, state := DecideUplink(in, state)
+	if action != UplinkOff || !wantsCellularCM(UplinkModeAuto, false, false, state) {
+		t.Fatal("Wi-Fi failure did not select CM")
+	}
+	if wantsCellularCM(UplinkModeAuto, true, false, state) ||
+		wantsCellularCM(UplinkModeAuto, false, true, state) ||
+		wantsCellularCM(UplinkModeAuto, false, false, UplinkState{}) ||
+		wantsCellularCM(UplinkModeWiFi, false, false, state) ||
+		!wantsCellularCM(UplinkModeCellular, false, false, UplinkState{}) {
+		t.Fatal("invalid CM selection")
+	}
+	in.STAOn = false
+	in.Now = in.Now.Add(uplinkProbeEvery + time.Second)
+	action, _, state = DecideUplink(in, state)
+	if action != UplinkOn || wantsCellularCM(UplinkModeAuto, false, false, state) {
+		t.Fatal("CM during Wi-Fi probe")
+	}
+	in.STAOn = true
+	in.Now = in.Now.Add(uplinkProbeWindow + time.Second)
+	action, _, state = DecideUplink(in, state)
+	if action != UplinkOff || !wantsCellularCM(UplinkModeAuto, false, false, state) {
+		t.Fatal("CM did not resume after failed probe")
 	}
 }

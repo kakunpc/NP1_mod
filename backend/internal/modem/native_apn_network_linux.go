@@ -148,24 +148,45 @@ func captureNativeAPNNetwork(ctx context.Context) (nativeAPNNetworkBaseline, err
 	return out, e
 }
 func restoreNativeAPNDefault(ctx context.Context, before nativeAPNNetworkBaseline) (string, error) {
-	stock, e := nativeAPNStockSnapshot(ctx)
-	if e != nil || stock != before.stock {
-		return "blocked", errors.New("APN_STOCK_SERVICE_CHANGED")
+	return restoreAPNRoute(ctx, before, nativeAPNRouteIO{nativeAPNStockSnapshot, nativeAPNWiFiStatus, nativeAPNCommand, captureNativeAPNHotspot})
+}
+
+type nativeAPNRouteIO struct {
+	stock   func(context.Context) (string, error)
+	wifi    func(context.Context) (nativeAPNWiFiState, error)
+	command func(context.Context, string, ...string) (string, error)
+	hotspot func(context.Context) (nativeAPNHotspotBaseline, error)
+}
+
+func restoreAPNRoute(ctx context.Context, before nativeAPNNetworkBaseline, d nativeAPNRouteIO) (string, error) {
+	// A transient local AP failure must not strand the independent STA.
+	// Still require the complete hotspot proof before reporting success.
+	status, err := restoreAPNWiFiRoute(ctx, before, d)
+	if err != nil {
+		return status, err
 	}
 	if before.hotspot != nil {
-		current, hotspotError := captureNativeAPNHotspot(ctx)
+		current, hotspotError := d.hotspot(ctx)
 		if hotspotError != nil || current != *before.hotspot {
 			return "blocked", errors.New("APN_HOTSPOT_MANAGEMENT_CHANGED")
 		}
 	}
+	return status, nil
+}
+
+func restoreAPNWiFiRoute(ctx context.Context, before nativeAPNNetworkBaseline, d nativeAPNRouteIO) (string, error) {
+	stock, e := d.stock(ctx)
+	if e != nil || stock != before.stock {
+		return "blocked", errors.New("APN_STOCK_SERVICE_CHANGED")
+	}
 	if len(before.defaultRoute) == 0 {
 		return "not-needed", nil
 	}
-	wifi, e := nativeAPNWiFiStatus(ctx)
+	wifi, e := d.wifi(ctx)
 	if e != nil || !nativeAPNWiFiUnchanged(before.wifi, wifi) {
 		return "blocked", errors.New("APN_WIFI_PROFILE_CHANGED")
 	}
-	address, e := nativeAPNCommand(ctx, "/sbin/ip", "-o", "-4", "address", "show", "dev", "wlan0")
+	address, e := d.command(ctx, "/sbin/ip", "-o", "-4", "address", "show", "dev", "wlan0")
 	if e != nil {
 		return "blocked", e
 	}
@@ -173,7 +194,7 @@ func restoreNativeAPNDefault(ctx context.Context, before nativeAPNNetworkBaselin
 	if e != nil || prefix != before.prefix {
 		return "blocked", errors.New("APN_WIFI_ADDRESS_CHANGED")
 	}
-	raw, e := nativeAPNCommand(ctx, "/sbin/ip", "-4", "route", "show", "table", "main", "default")
+	raw, e := d.command(ctx, "/sbin/ip", "-4", "route", "show", "table", "main", "default")
 	if e != nil {
 		return "blocked", e
 	}
@@ -185,18 +206,20 @@ func restoreNativeAPNDefault(ctx context.Context, before nativeAPNNetworkBaselin
 		return "blocked", errors.New("APN_COMPETING_DEFAULT_ROUTE")
 	}
 	args := append([]string{"-4", "route", "add"}, before.defaultRoute...)
-	if _, e = nativeAPNCommand(ctx, "/sbin/ip", args...); e != nil {
-		return "failed", e
-	}
-	raw, e = nativeAPNCommand(ctx, "/sbin/ip", "-4", "route", "show", "table", "main", "default")
+	// DHCP may win the add race. Only exact kernel readback counts.
+	_, addErr := d.command(ctx, "/sbin/ip", args...)
+	raw, e = d.command(ctx, "/sbin/ip", "-4", "route", "show", "table", "main", "default")
 	if e != nil || strings.Join(strings.Fields(raw), " ") != expected {
+		if addErr != nil {
+			return "failed", errors.New("APN_DEFAULT_ROUTE_ADD_FAILED")
+		}
 		return "failed", errors.New("APN_DEFAULT_ROUTE_READBACK_FAILED")
 	}
-	wifi, e = nativeAPNWiFiStatus(ctx)
+	wifi, e = d.wifi(ctx)
 	if e != nil || !nativeAPNWiFiUnchanged(before.wifi, wifi) {
 		return "failed", errors.New("APN_WIFI_RECOVERY_READBACK_FAILED")
 	}
-	stock, e = nativeAPNStockSnapshot(ctx)
+	stock, e = d.stock(ctx)
 	if e != nil || stock != before.stock {
 		return "failed", errors.New("APN_STOCK_SERVICE_CHANGED")
 	}
@@ -208,13 +231,14 @@ func settleNativeAPNDefault(ctx context.Context, before nativeAPNNetworkBaseline
 	result := "preserved"
 	for {
 		status, e := restoreNativeAPNDefault(ctx, before)
-		if status == "restored" || result != "restored" {
+		// Revalidate every guard on each pass. Never retry the APN write.
+		if e == nil && (status == "restored" || result != "restored") {
 			result = status
 		}
-		if e != nil {
-			return result, e
-		}
 		if !time.Now().Before(until) {
+			if e != nil {
+				return status, e
+			}
 			return result, nil
 		}
 		select {

@@ -28,7 +28,7 @@ func TestIssueFieldReceipt(t *testing.T) {
 		func(v *modem.NativeAPNSameProfileTrial) { v.Profile2StillAbsent = nil },
 		func(v *modem.NativeAPNSameProfileTrial) { v.SavedFieldsMatched = new(bool) },
 		func(v *modem.NativeAPNSameProfileTrial) { v.RecoveryRequired = true },
-		func(v *modem.NativeAPNSameProfileTrial) { v.RouteRecoveryStatus = "restored" },
+		func(v *modem.NativeAPNSameProfileTrial) { v.RouteRecoveryStatus = "blocked" },
 		func(v *modem.NativeAPNSameProfileTrial) { v.Status = "unknown" },
 		func(v *modem.NativeAPNSameProfileTrial) { v.ObservedAt = now.Add(-3 * time.Minute) },
 	} {
@@ -53,7 +53,8 @@ func TestIssueFieldReceipt(t *testing.T) {
 	if e := os.Remove(path); e != nil {
 		t.Fatal(e)
 	}
-	for range 2 {
+	for _, status := range []string{"preserved", "restored"} {
+		trial.RouteRecoveryStatus = status
 		if e := issue(trial, nil); e != nil || !apnFieldReadyAt(path, now) {
 			t.Fatal("receipt failed", e)
 		}

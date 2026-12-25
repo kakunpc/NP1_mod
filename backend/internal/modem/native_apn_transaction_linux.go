@@ -80,6 +80,11 @@ func RecoverNativeAPNManagementRouteSince(ctx context.Context, since time.Time) 
 		return "unknown", e
 	}
 	defer root.Close()
+	unlock, err := lockNativeAPNTransaction()
+	if err != nil {
+		return "blocked", err
+	}
+	defer unlock()
 	var backup privateNativeAPNBackup
 	if e = readRecoveryMetadata(root, "native-transaction.json", &backup); e != nil {
 		return "unknown", e
@@ -102,7 +107,10 @@ func RecoverNativeAPNManagementRouteSince(ctx context.Context, since time.Time) 
 	if !nativeAPNManagementReady(baseline) {
 		return "blocked", errors.New("APN_MANAGEMENT_BACKUP_UNVERIFIED")
 	}
-	return restoreNativeAPNDefault(ctx, baseline)
+	if len(route) == 0 && wifi.state == "COMPLETED" {
+		return "blocked", errors.New("APN_NO_SAVED_WIFI_DEFAULT")
+	}
+	return settleNativeAPNDefault(ctx, baseline)
 }
 func stringsJoinRoute(route []string) string {
 	var out string

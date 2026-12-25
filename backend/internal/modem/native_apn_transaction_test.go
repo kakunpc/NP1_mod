@@ -170,3 +170,29 @@ func TestNativeAPNTransactionBackupFailureDoesNotWrite(t *testing.T) {
 		t.Fatal(out, e, *calls)
 	}
 }
+
+func TestSameProfileTrialRequiresAndRecoversDefault(t *testing.T) {
+	dep, _, calls := nativeAPNFixtureIO(t)
+	if _, err := runNativeAPNTransactionMode(t.Context(), savedAPNProfile{}, dep, true); err == nil || *calls != 0 {
+		t.Fatal("trial without Wi-Fi default")
+	}
+	base := dep.network
+	dep.network = func(ctx context.Context) (nativeAPNNetworkBaseline, error) {
+		b, e := base(ctx)
+		b.defaultRoute = strings.Fields("default via 192.0.2.1 dev wlan0")
+		return b, e
+	}
+	out, err := runNativeAPNTransactionMode(t.Context(), savedAPNProfile{}, dep, true)
+	if err != nil || out.Status != "applied" || out.RouteRecoveryStatus != "restored" || out.RecoveryRequired || *calls != 1 {
+		t.Fatal(out.Status, err)
+	}
+	restores := 0
+	dep.restoreRoute = func(context.Context, nativeAPNNetworkBaseline) (string, error) { restores++; return "restored", nil }
+	dep.connect = func(context.Context, savedAPNProfile) (NativeAPNStatus, error) {
+		return NativeAPNStatus{}, errors.New("interrupted")
+	}
+	out, err = runNativeAPNTransactionMode(t.Context(), savedAPNProfile{}, dep, true)
+	if err == nil || restores != 2 || out.RouteRecoveryStatus != "restored" {
+		t.Fatal("failed trial did not restore", restores, err)
+	}
+}

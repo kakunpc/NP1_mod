@@ -180,6 +180,9 @@ func runNativeAPNTransactionMode(ctx context.Context, target savedAPNProfile, de
 	if !nativeAPNManagementReady(network) {
 		return out, errors.New("APN_MANAGEMENT_PATH_UNVERIFIED")
 	}
+	if sameOnly && (network.wifi.state != "COMPLETED" || len(network.defaultRoute) == 0) {
+		return out, errors.New("APN_TRIAL_REQUIRES_WIFI_DEFAULT")
+	}
 	out.ManagementPath = nativeAPNManagementKind(network)
 	original, e := dep.profiles(ctx)
 	if e != nil || !original.profiles[0].nativeFieldsComplete() {

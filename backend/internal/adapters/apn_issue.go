@@ -51,7 +51,7 @@ func issueFieldReceipt(dir string, raw []byte, now time.Time, verify func() erro
 	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF || r.Source != "stock-npmcom-owner-profile1" || r.Status != "applied" ||
 		!r.BackupSaved || !r.Attempted || !r.Accepted || !r.ManagementSettled || !r.Profile2Omitted ||
 		r.SavedFieldsMatched == nil || !*r.SavedFieldsMatched || r.Profile2StillAbsent == nil || !*r.Profile2StillAbsent ||
-		r.RouteRecoveryStatus != "preserved" || r.RecoveryRequired || r.Restored || r.ObservedAt.After(now) || now.Sub(r.ObservedAt) > 2*time.Minute || verify() != nil {
+		(r.RouteRecoveryStatus != "preserved" && r.RouteRecoveryStatus != "restored") || r.RecoveryRequired || r.Restored || r.ObservedAt.After(now) || now.Sub(r.ObservedAt) > 2*time.Minute || verify() != nil {
 		return errFieldTrial
 	}
 	unlock, err := apnEditorLock(dir, true, true)

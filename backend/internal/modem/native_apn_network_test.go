@@ -55,3 +55,14 @@ func TestNativeAPNDataLinkDoesNotTreatLinkLocalAsEgress(t *testing.T) {
 		t.Fatal("wrong-interface address accepted")
 	}
 }
+
+func TestNativeAPNUplinkDHCPDefault(t *testing.T) {
+	for _, proto := range []string{"186", "bgp"} {
+		for _, metric := range []string{"501", "502"} {
+			_, err := parseNativeAPNDefault("default via 192.0.2.1 dev wlan0 proto "+proto+" metric "+metric, "192.0.2.9")
+			if (err == nil) != (metric == "501") {
+				t.Fatal(proto, metric, err)
+			}
+		}
+	}
+}

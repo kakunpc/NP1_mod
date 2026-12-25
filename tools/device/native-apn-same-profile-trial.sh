@@ -13,6 +13,7 @@ mkdir -p "$BASE"
 test "$(stat -c %u "$BASE")" = 0
 chmod 0700 "$BASE"
 mkdir "$BASE/lock" || { echo 'A native APN trial is in progress' >&2; exit 2; }
+TRIAL_STARTED=0
 ISSUE_RECEIPT=${1:-}
 WORKER_WAS_ACTIVE=0
 if systemctl is-active --quiet np1-control-modem.service; then WORKER_WAS_ACTIVE=1; fi
@@ -34,6 +35,14 @@ finish() {
         if ! systemctl start np1-control-modem.service; then result=1; fi
         if ! "$BASE/ncc" --mode profiles-observer-check > "$BASE/observer-check.txt" 2>&1; then
             echo 'Modem observer did not recover measured signal' >&2
+            result=1
+        fi
+    fi
+    # The child can time out or the stock owner can remove the route late.
+    # Only the backup captured since this lock was created is eligible.
+    if test "$TRIAL_STARTED" = 1; then
+        if ! "$BASE/ncc" --mode native-apn-trial-route-recover > "$BASE/recovery.json" 2> "$BASE/recovery-error.txt"; then
+            echo 'Trial route recovery unverified; inspect private recovery-error.txt' >&2
             result=1
         fi
     fi
@@ -66,6 +75,8 @@ trap finish 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+test ! -L "$BASE/recovery.json"
+test ! -L "$BASE/recovery-error.txt"
 test ! -L "$BASE/summary.json"
 test ! -L "$BASE/error.txt"
 test ! -L "$BASE/ncc.new"
@@ -75,6 +86,7 @@ cp bin/ncc "$BASE/ncc.new"
 chmod 0700 "$BASE/ncc.new"
 mv -f "$BASE/ncc.new" "$BASE/ncc"
 if test "$WORKER_WAS_ACTIVE" = 1; then systemctl stop np1-control-modem.service; fi
+TRIAL_STARTED=1
 python3 - <<'PY'
 import signal, subprocess
 base='/run/np1-native-apn-same-profile'

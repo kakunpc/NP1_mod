@@ -276,7 +276,7 @@ func RunUplinkSupervisor(ctx context.Context) error {
 			// Read the mode again inside the lock, alongside manual setup and PUT.
 			mode = uplinkMode()
 			status.Mode = mode
-			if mode != UplinkModeCellular {
+			if mode == UplinkModeWiFi {
 				cm.stop()
 			}
 			on, stockErr := stockSTAOn()
@@ -369,6 +369,9 @@ func RunUplinkSupervisor(ctx context.Context) error {
 						action, reason, next = DecideUplink(in, state)
 					}
 				}
+				if action == UplinkOn {
+					cm.stop()
+				}
 				if action != UplinkNone {
 					if e := requestSTA(ctx, action == UplinkOn); e != nil {
 						status.Error = e.Error()
@@ -391,9 +394,7 @@ func RunUplinkSupervisor(ctx context.Context) error {
 						log.Printf("uplink: STA %s (%s)", action, reason)
 					}
 				}
-				if mode == UplinkModeCellular && !on && !setupActive {
-					cm.tick(ctx, mode, time.Now())
-				}
+				cm.tick(ctx, wantsCellularCM(mode, on, setupActive, next), time.Now())
 				state = next
 				if err := config.Atomic(uplinkStateFile, state); err == nil && !setupActive && !use.Until.IsZero() && (!restoreOff || !on) {
 					_ = os.Remove(uplinkWiFiUseFile)

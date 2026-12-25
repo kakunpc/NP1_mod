@@ -174,6 +174,11 @@ func parseNativeAPNDefault(raw, expectedAddress string) ([]string, error) {
 	if e != nil || !gateway.Is4() || !gateway.IsGlobalUnicast() {
 		return nil, errors.New("APN_DEFAULT_GATEWAY_INVALID")
 	}
+	// uplink_dhcp.go installs exactly this protocol/metric pair. Some
+	// iproute2 builds render RTPROT_BGP (186) by name.
+	if len(words) == 9 && words[5] == "proto" && (words[6] == "186" || words[6] == "bgp") && words[7] == "metric" && words[8] == "501" {
+		return words, nil
+	}
 	seen := map[string]bool{}
 	for i := 5; i < len(words); i += 2 {
 		if i+1 >= len(words) || seen[words[i]] {
