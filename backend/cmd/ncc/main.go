@@ -248,6 +248,11 @@ func main() {
 			log.Fatal(e)
 		}
 		return
+	case "native-apn-field-ready":
+		if adapters.IssueAPNFieldReady() != nil {
+			log.Fatal("APN_FIELD_VALIDATION_FAILED")
+		}
+		return
 	case "native-apn-same-profile-trial":
 		if e := runNativeAPNSameProfileTrial(); e != nil {
 			log.Fatal(e)

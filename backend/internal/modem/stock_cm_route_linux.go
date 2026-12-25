@@ -15,6 +15,11 @@ import (
 // A deleted/replaced executable still selects the CM path and fails its hash/
 // exe proof, rather than getting a less restrictive retry.
 func stockCMProcessPresent(ctx context.Context) (bool, error) {
+	return OtherCMRunning(ctx, 0)
+}
+
+// OtherCMRunning excludes only the supervisor's own unreaped child.
+func OtherCMRunning(ctx context.Context, childPID int) (bool, error) {
 	items, err := os.ReadDir("/proc")
 	if err != nil || len(items) > 4096 {
 		return false, errors.New("STOCK_CM_ROUTE_PROC_UNAVAILABLE")
@@ -24,7 +29,7 @@ func stockCMProcessPresent(ctx context.Context) (bool, error) {
 			return false, errors.New("STOCK_CM_ROUTE_TIMEOUT")
 		}
 		pid, err := strconv.ParseUint(item.Name(), 10, 32)
-		if err != nil || pid == 0 {
+		if err != nil || pid == 0 || int(pid) == childPID {
 			continue
 		}
 		exe, err := os.Readlink(filepath.Join("/proc", item.Name(), "exe"))

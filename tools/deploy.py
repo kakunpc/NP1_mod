@@ -13,7 +13,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--serial', required=True)
 parser.add_argument('--password-file', type=pathlib.Path)
 parser.add_argument('--bundle', type=pathlib.Path, help='Minimal bundle for a supported worker or updater update (must be below artifacts/)')
-parser.add_argument('--action', choices=('install', 'install-owner-recovery', 'rollback-owner-recovery', 'install-vpn', 'verify', 'rollback', 'uninstall', 'stock-start-install', 'nas-backup-install', 'web-worker-update', 'led-broker-recovery-update', 'update-install', 'update-upgrade', 'recorder-hook-update', 'recorder-hook-prune', 'journey-update', 'native-worker-update', 'modem-worker-update', 'ap-worker-update', 'ap-smoke', 'ap-dhcp-smoke', 'gobinet-readonly', 'gobinet-status-readonly', 'gobinet-profiles-readonly', 'gobinet-profile-list-readonly', 'native-apn-status-readonly', 'native-apn-network-readonly', 'native-apn-same-profile-trial', 'native-apn-route-recover', 'apn-editor-seed', 'native-alexa-preflight', 'native-alexa-get', 'native-alexa-roundtrip', 'native-preflight', 'native-vendor-read', 'native-sensitivity-trial', 'native-detection-trial', 'firewall-update'), default='install')
+parser.add_argument('--action', choices=('install', 'install-owner-recovery', 'rollback-owner-recovery', 'install-vpn', 'verify', 'rollback', 'uninstall', 'stock-start-install', 'nas-backup-install', 'web-worker-update', 'led-broker-recovery-update', 'update-install', 'update-upgrade', 'recorder-hook-update', 'recorder-hook-prune', 'journey-update', 'native-worker-update', 'modem-worker-update', 'ap-worker-update', 'ap-smoke', 'ap-dhcp-smoke', 'gobinet-readonly', 'gobinet-status-readonly', 'gobinet-profiles-readonly', 'gobinet-profile-list-readonly', 'native-apn-status-readonly', 'native-apn-network-readonly', 'native-apn-same-profile-trial', 'native-apn-field-ready', 'native-apn-route-recover', 'apn-editor-seed', 'native-alexa-preflight', 'native-alexa-get', 'native-alexa-roundtrip', 'native-preflight', 'native-vendor-read', 'native-sensitivity-trial', 'native-detection-trial', 'firewall-update'), default='install')
 parser.add_argument('--update-key-file', type=pathlib.Path, help='Trusted 64-character hex Ed25519 public key for update-install')
 parser.add_argument('--update-repository', default='sochov/NP1_mod', help='Public GitHub OWNER/REPO for update-install')
 args = parser.parse_args()
@@ -35,7 +35,7 @@ elif args.update_key_file:
     parser.error('--update-key-file is only used by update-install')
 root = pathlib.Path(__file__).resolve().parent.parent
 profile_action = args.action in ('gobinet-profiles-readonly', 'gobinet-profile-list-readonly', 'native-apn-status-readonly', 'apn-editor-seed')
-native_apn_action = args.action in ('native-apn-status-readonly', 'native-apn-network-readonly', 'native-apn-same-profile-trial', 'native-apn-route-recover')
+native_apn_action = args.action in ('native-apn-status-readonly', 'native-apn-network-readonly', 'native-apn-same-profile-trial', 'native-apn-field-ready', 'native-apn-route-recover')
 recorder_action = args.action in ('recorder-hook-update', 'recorder-hook-prune')
 bundle = root / 'artifacts' / ('ncc-recorder-hook' if recorder_action else 'ncc-native-apn-readonly' if native_apn_action else 'ncc-profiles-readonly' if profile_action else 'ncc')
 if args.bundle:

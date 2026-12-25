@@ -13,6 +13,7 @@ mkdir -p "$BASE"
 test "$(stat -c %u "$BASE")" = 0
 chmod 0700 "$BASE"
 mkdir "$BASE/lock" || { echo 'A native APN trial is in progress' >&2; exit 2; }
+ISSUE_RECEIPT=${1:-}
 WORKER_WAS_ACTIVE=0
 if systemctl is-active --quiet np1-control-modem.service; then WORKER_WAS_ACTIVE=1; fi
 stock_snapshot() {
@@ -54,6 +55,9 @@ def normalized(name):
 if normalized('before-firewall.txt') != normalized('after-firewall.txt'):
     raise SystemExit('Firewall rules changed; private snapshots retained')
 PY
+    if test "$result" = 0 && test "$ISSUE_RECEIPT" = field-ready; then
+        "$BASE/ncc" --mode native-apn-field-ready < "$BASE/summary.json" || result=1
+    fi
     rmdir "$BASE/lock" || result=1
     if test "$result" = 0; then echo 'Same-profile owner trial completed; stock services and network preserved'; fi
     exit "$result"
@@ -62,6 +66,9 @@ trap finish 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+test ! -L "$BASE/summary.json"
+test ! -L "$BASE/error.txt"
+test ! -L "$BASE/ncc.new"
 stock_snapshot > "$BASE/before.txt"
 network_snapshot before
 cp bin/ncc "$BASE/ncc.new"

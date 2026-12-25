@@ -1,0 +1,101 @@
+package adapters
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+)
+
+func TestCellularEligibility(t *testing.T) {
+	v := apnDefaults()
+	now := time.Now()
+	rev := 1
+	v.Revision = 1
+	v.Profiles[0].Enabled = true
+	if appliedProfile1(v) {
+		t.Fatal("saved only")
+	}
+	v.AppliedRevision, v.AppliedAt = &rev, &now
+	if !appliedProfile1(v) {
+		t.Fatal("applied rejected")
+	}
+	v.Profiles[1].Enabled = true
+	if appliedProfile1(v) {
+		t.Fatal("profile2")
+	}
+	v.Profiles[1].Enabled = false
+	v.Revision++
+	if appliedProfile1(v) {
+		t.Fatal("stale")
+	}
+}
+
+func TestCellularAttempts(t *testing.T) {
+	var m cellularManager
+	ctx := t.Context()
+	now := time.Now()
+	calls := 0
+	fail := func(context.Context) (*exec.Cmd, error) { calls++; return nil, errors.New("blocked") }
+	m.run(ctx, 1, now, fail)
+	m.run(ctx, 1, now.Add(time.Second), fail)
+	if calls != 1 {
+		t.Fatal("backoff")
+	}
+	for i := 1; i <= 8; i++ {
+		m.run(ctx, 1, now.Add(time.Duration(i)*time.Hour), fail)
+	}
+	if calls != 4 {
+		t.Fatal(calls)
+	}
+	m.run(ctx, 2, now, fail)
+	if calls != 5 {
+		t.Fatal("revision reset")
+	}
+}
+
+func TestCMChild(t *testing.T) {
+	if os.Getenv("NCC_TEST_CM") == "1" {
+		time.Sleep(time.Minute)
+		return
+	}
+	var m cellularManager
+	defer m.stop()
+	calls := 0
+	start := func(ctx context.Context) (*exec.Cmd, error) {
+		calls++
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCMChild$")
+		cmd.Env = append(os.Environ(), "NCC_TEST_CM=1")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd, nil
+	}
+	now := time.Now()
+	m.run(t.Context(), 1, now, start)
+	m.run(t.Context(), 1, now.Add(time.Hour), start)
+	if calls != 1 {
+		t.Fatal("duplicate child")
+	}
+	done := m.done
+	m.tick(t.Context(), UplinkModeWiFi, now)
+	select {
+	case <-done:
+	default:
+		t.Fatal("child not reaped")
+	}
+}
+
+func TestCMStockOwnerDoesNotConsumeAttempts(t *testing.T) {
+	var m cellularManager
+	now := time.Now()
+	stock := func(context.Context) (*exec.Cmd, error) { return nil, nil }
+	for i := range 6 {
+		m.run(t.Context(), 1, now.Add(time.Duration(i)*time.Minute), stock)
+	}
+	if m.attempts != 0 || m.cancel != nil {
+		t.Fatal("stock owner treated as a child or failure")
+	}
+}

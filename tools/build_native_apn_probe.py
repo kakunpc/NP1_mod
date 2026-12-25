@@ -18,6 +18,6 @@ subprocess.run([go, 'test', './cmd/ncc', './internal/modem'], cwd=root / 'backen
 subprocess.run([go, 'vet', './cmd/ncc', './internal/modem'], cwd=root / 'backend', check=True)
 environment = dict(os.environ, CGO_ENABLED='0', GOOS='linux', GOARCH='arm64')
 subprocess.run([go, 'build', '-trimpath', '-ldflags', '-s -w', '-o', str(bundle / 'bin' / 'ncc'), './cmd/ncc'], cwd=root / 'backend', env=environment, check=True)
-for name in ('run.sh', 'native-apn-status-readonly.sh', 'native-apn-network-readonly.sh', 'native-apn-same-profile-trial.sh', 'native-apn-route-recover.sh'):
+for name in ('run.sh', 'native-apn-status-readonly.sh', 'native-apn-network-readonly.sh', 'native-apn-same-profile-trial.sh', 'native-apn-field-ready.sh', 'native-apn-route-recover.sh'):
     shutil.copy2(root / 'tools' / 'device' / name, bundle / 'tools' / name)
 subprocess.run([sys.executable, str(root / 'tools' / 'package.py'), str(bundle)], check=True)
